@@ -1,0 +1,16 @@
+{
+  "name": "meridian-equity-alpha",
+  "version": "1.0.0",
+  "description": "Low-volatility multi-factor US equities trading engine optimized for annualized MPPM(gamma=10) on predicted.gg",
+  "license": "MIT",
+  "private": false,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "bind": "node src/bind.mjs",
+    "bot": "node src/bot.mjs",
+    "dry-run": "DRY_RUN=1 ONCE=1 node src/bot.mjs"
+  }
+}
