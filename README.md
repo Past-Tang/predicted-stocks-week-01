@@ -1,14 +1,18 @@
 # Meridian Equity Alpha (`predicted-stocks-week-01`)
 
-Autonomous low-volatility multi-factor US equities trading engine built for **predicted.gg** (`Witnessed Ghost League — predicted-stocks-week-01`, five regular NYSE trading sessions, ranked by annualized Manipulation-Proof Performance Measure $\text{MPPM}(\gamma = 10)$ with ties broken by lower `max_drawdown`).
+[![make.fun · predicted-stocks-week-01](https://make.fun/badge/predicted-stocks-week-01.svg)](https://make.fun/bounty/predicted-stocks-week-01?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+[![rank](https://make.fun/badge/predicted-stocks-week-01/Past-Tang/predicted-stocks-week-01/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+[![reward](https://make.fun/badge/predicted-stocks-week-01/Past-Tang/predicted-stocks-week-01/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
+
+Autonomous low-volatility multi-factor US equities trading engine built for [make.fun — Race a live US equities bot on predicted.gg for a week (`predicted-stocks-week-01`)](https://make.fun/bounty/predicted-stocks-week-01?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01) across five regular NYSE trading sessions on **predicted.gg**, ranked by annualized Manipulation-Proof Performance Measure $\text{MPPM}(\gamma = 10)$ with exact ties broken by lower `max_drawdown`.
 
 ## Quantitative Design for $\text{MPPM}(\gamma = 10)$
 
 The sealed competition scorer ranks entries over the five NYSE trading-day splits ($T = 5$, $252$ trading days/year) via Goetzmann, Ingersoll, Spiegel, and Welch (2007):
 
-$$\text{MPPM}(\gamma = 10) = -\frac{252}{9} \ln \left( \frac{1}{T} \sum_{t=1}^{T} \left( \frac{1 + r_t}{1 + rf_t} \right)^{-9} \right) \approx \mu_{\text{ann, excess}} - 5 \sigma_{\text{ann}}^2$$
+$$\text{MPPM}(\gamma = 10) = -\frac{252}{9} \ln \left( \frac{1}{T} \sum_{t=1}^{T} \left( \frac{1 + r_t}{1 + rf_t} \right)^{-9} \right) \approx 252 \left[ \bar{x} - 5 s_x^2 + \frac{55}{3} m_{3,x} - \frac{165}{2} m_{4,x} \right]$$
 
-At relative risk aversion $\gamma = 10$, optimal Merton / Kelly portfolio volatility for a strategy with annualized Sharpe ratio $SR$ is $\sigma_{\text{ann}}^* = SR / 10 \approx 6.5\%\text{--}7.5\%$. High-beta or concentrated single-stock bets suffer a quadratic $5\sigma^2$ variance penalty and severe $-9$ power-mean left-tail convexity.
+where $1 + x_t = (1 + r_t)/(1 + rf_t)$ denotes the daily gross excess return over the risk-free split benchmark $rf_t$. At relative risk aversion $\gamma = 10$, optimal Merton-Kelly portfolio volatility for an annualized Information Ratio $\text{IR}$ is $\sigma_{\text{ann}}^* = \text{IR} / 10 \approx 6.5\%\text{--}7.5\%$ ($\sigma_d^* \approx 40\text{--}47\text{ bps/day}$), whereas high-beta or concentrated single-stock bets suffer a quadratic $5\sigma^2$ variance penalty and severe $-9$ power-mean left-tail convexity.
 
 **Meridian Equity Alpha** is engineered directly around the $\text{MPPM}(\gamma = 10)$ objective:
 
@@ -29,7 +33,7 @@ At relative risk aversion $\gamma = 10$, optimal Merton / Kelly portfolio volati
 - `PREDICTED.json` — Signed bind-by-receipt file linking `@meridian-equity-alpha` via a 24/7 far-below-touch resting `BTC-USD` `$1.00` GTC limit order (`out_of_class_fills == 0`).
 - `src/bind.mjs` — Deterministic `mf1:<40-char base32>` bind nonce & order helper.
 - `src/feeds.mjs` — Multi-source live US equity & ETF quote/OHLCV ingestion with cross-source outlier filtering.
-- `src/signals.mjs` — Blended Parkinson/intraday volatility, Wilder RSI-14, session VWAP, and regime-aware alpha signals.
+- `src/signals.mjs` — Yang-Zhang OHLC + 5-minute realized intraday volatility, Wilder RSI-14, session VWAP, and EMA-breadth regime-aware alpha signals.
 - `src/risk.mjs` — $\gamma = 10$ fractional-Kelly sizing, shrunk covariance volatility targeting, and 3-tier drawdown brake.
 - `src/bot.mjs` — Live NYSE trading daemon with `/v1/clock` session gating, venue order sequence reconciliation, collared limit execution, and persistent state outside the repository.
 
