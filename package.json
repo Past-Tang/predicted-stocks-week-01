@@ -11,6 +11,7 @@
   "scripts": {
     "bind": "node src/bind.mjs",
     "bot": "node src/bot.mjs",
-    "dry-run": "DRY_RUN=1 ONCE=1 node src/bot.mjs"
+    "dry-run": "DRY_RUN=1 ONCE=1 node src/bot.mjs",
+    "test": "node --test test/v2-engine.test.mjs"
   }
 }

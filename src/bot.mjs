@@ -1,69 +1,138 @@
-// Live US equities trading daemon for predicted-stocks-week-01 (Node 22+, stdlib only).
-// Executes volatility-targeted MPPM(gamma=10) rebalancing across regular NYSE sessions,
-// persists monotonic mf1.<commit8>.<n> order counters outside the repository, reconciles
-// venue orders on cold start, and supports DRY_RUN=1 live market simulation.
+// Live US equities intraday levered bracket daemon for predicted-stocks-week-01 (Node 22+, stdlib only).
+// Features:
+//   - Adaptive dual-cadence polling: 20s during regular NYSE hours (and pre-open countdown), 240s off-hours
+//   - Dynamic /v1/clock.next_close EOD flatten-to-cash (-10m normal days, -15m on 2026-12-30 final day)
+//   - Safe regular-hours legacy v1 stock/ETF unwind (14:31Z+) with triple-locked BTC-USD bind protection
+//   - 4-tier intraday profit-lock ratchet (+1.3% / +2.4% / +3.6% / +5.2%) & -0.95% hard daily stop-loss
+//   - Instrument min_qty / integer-share formatting, <= 35 bps spread guard, and <= $11.5k TWAP child slicing
+//   - Global monotonic mf1.<commit8>.<n> order sequence reconciliation across commit rotations
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { DEFAULT_UNIVERSE, fetchUniverseSnapshot } from './feeds.mjs';
-import { evaluateUniverseSignals } from './signals.mjs';
-import { buildTargetPortfolio, DEFAULT_RISK_CONFIG } from './risk.mjs';
+import { buildActiveUniverse, fetchUniverseSnapshot, getInstrumentMeta } from './feeds.mjs';
+import { evaluateLeveredPairSignals } from './signals.mjs';
+import {
+  buildLeveredBracketPortfolio,
+  createFreshDayBracket,
+  DEFAULT_RISK_CONFIG,
+  evaluateOpenPositionStops,
+  shouldFlattenForClose,
+  updateIntradayBracketState,
+} from './risk.mjs';
 
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
+const ANY_MF1_TAG_RE = /^mf1\.[0-9a-f]{8}\.([0-9]+)$/i;
 const ASSET_CLASS = 'stock';
 const TIME_IN_FORCE = 'day';
 const RACE_FROM = '2026-12-23T04:13:00Z';
 const RACE_TO = '2026-12-30T22:13:00Z';
-const TWAP_CHILD_MAX_NOTIONAL = 14_000;
+export const TWAP_CHILD_MAX_NOTIONAL = 11_500;
 
-function resolveBoundHandle() {
-  const envHandle = process.env.PREDICTED_AGENT_HANDLE?.trim();
-  if (envHandle) return envHandle;
+export function resolveBindMetadata() {
+  let handle = process.env.PREDICTED_AGENT_HANDLE?.trim() || '';
+  let orderId = 'ord_foef2ovcbujrg76fshhe5qokgy';
+  let clientOrderId = '';
   try {
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
     const bindDoc = JSON.parse(readFileSync(join(repoRoot, 'PREDICTED.json'), 'utf8'));
-    if (typeof bindDoc?.handle === 'string' && bindDoc.handle.trim()) {
-      return bindDoc.handle.trim();
+    if (!handle && typeof bindDoc?.handle === 'string') handle = bindDoc.handle.trim();
+    if (typeof bindDoc?.receipt?.order_id === 'string') orderId = bindDoc.receipt.order_id.trim();
+    if (typeof bindDoc?.order?.client_order_id === 'string') {
+      clientOrderId = bindDoc.order.client_order_id.trim();
     }
   } catch {
-    // optional fallback
+    // optional fallback when running standalone tests
   }
-  return '';
+  return { handle, orderId, clientOrderId };
 }
 
-function loadPersistedState(statePath, commit8) {
+/** Triple-locked guard ensuring the resting BTC-USD bind order is NEVER canceled or touched. */
+export function isProtectedBindOrder(ord, bindMeta = {}) {
+  if (!ord || typeof ord !== 'object') return true;
+  const cid = String(ord.client_order_id ?? '');
+  if (ord.asset_class !== ASSET_CLASS) return true;
+  if (ord.symbol === 'BTC-USD') return true;
+  if (cid.startsWith('mf1:')) return true;
+  if (bindMeta.orderId && ord.id === bindMeta.orderId) return true;
+  if (bindMeta.clientOrderId && cid === bindMeta.clientOrderId) return true;
+  return false;
+}
+
+/** Extract New York exchange calendar date (YYYY-MM-DD) and minutes elapsed since 09:30:00 NY regular open. */
+export function getNewYorkSessionClock(nowIso = new Date().toISOString()) {
+  const dt = new Date(nowIso);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(dt);
+
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  const nyDay = `${map.year}-${map.month}-${map.day}`;
+  const hour = Number(map.hour === '24' ? '0' : map.hour);
+  const minute = Number(map.minute);
+  const second = Number(map.second);
+  const minutesOfDay = hour * 60 + minute + second / 60;
+  const minutesSinceRegularOpen = minutesOfDay - (9 * 60 + 30);
+  return { nyDay, minutesSinceRegularOpen };
+}
+
+/** Adaptive dual-cadence poll interval: 20s during regular session / pre-open countdown, 240s off-hours. */
+export function computeAdaptiveSleepSec({
+  nyseRegularOpen,
+  minutesToNextOpen,
+  activePollSec = 20,
+  idlePollSec = 240,
+}) {
+  if (nyseRegularOpen) return activePollSec;
+  if (
+    Number.isFinite(minutesToNextOpen) &&
+    minutesToNextOpen >= 0 &&
+    minutesToNextOpen <= 4
+  ) {
+    return activePollSec;
+  }
+  return idlePollSec;
+}
+
+/** Load persisted daemon state, preserving monotonic seq & intraday bracket across commit8 rotations. */
+export function loadPersistedState(statePath, commit8) {
   const fallback = {
     commit8,
     seq: 0,
     peakEquity: 0,
-    currentDay: '',
-    dayOpenEquity: 0,
     ordersPlaced: 0,
+    dayBracket: null,
     lastUpdatedAt: null,
   };
   if (!existsSync(statePath)) return fallback;
   try {
     const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
-    if (parsed.commit8 && parsed.commit8 !== commit8) {
-      return { ...fallback, peakEquity: Number(parsed.peakEquity ?? 0) };
-    }
     return {
       ...fallback,
       ...parsed,
       commit8,
+      // Never reset seq on commit8 upgrade so mf1.<new_commit8>.<seq> continues strictly monotonically (>= 40)
       seq: Math.max(0, Number(parsed.seq ?? 0)),
       peakEquity: Math.max(0, Number(parsed.peakEquity ?? 0)),
-      dayOpenEquity: Math.max(0, Number(parsed.dayOpenEquity ?? 0)),
+      ordersPlaced: Math.max(0, Number(parsed.ordersPlaced ?? 0)),
+      dayBracket: parsed.dayBracket ?? null,
     };
   } catch {
     return fallback;
   }
 }
 
-function savePersistedState(statePath, state) {
+export function savePersistedState(statePath, state) {
   mkdirSync(dirname(statePath), { recursive: true });
   const tmp = `${statePath}.tmp`;
   const payload = {
@@ -88,7 +157,6 @@ async function venueJson(baseUrl, apiKey, path, init = {}, maxRetries = 2) {
       signal: AbortSignal.timeout(12000),
     });
     const text = await res.text();
-    // Retry idempotently on 503 signing_unavailable (receipt key rotation) or transient DB unavailability
     if (res.status === 503 && attempt < maxRetries) {
       const retrySec = Number(res.headers.get('retry-after') ?? '2');
       await new Promise((r) => setTimeout(r, Math.min(10, Math.max(1, retrySec)) * 1000));
@@ -102,7 +170,6 @@ async function venueJson(baseUrl, apiKey, path, init = {}, maxRetries = 2) {
   throw new Error(`Exhausted retries for ${path}`);
 }
 
-/** Query signed competition window snapshot for live daily rf and hard-gate counters. */
 async function fetchWindowTelemetry(baseUrl, apiKey, handle) {
   if (!handle) return null;
   const qs = new URLSearchParams({ from: RACE_FROM, to: RACE_TO, class: ASSET_CLASS });
@@ -113,26 +180,27 @@ async function fetchWindowTelemetry(baseUrl, apiKey, handle) {
   }
 }
 
-/** Reconcile monotonic mf1.<commit8>.<n> sequence counter against venue order history. */
-async function reconcileVenueSeq(baseUrl, apiKey, commit8, currentSeq) {
-  const page = await venueJson(baseUrl, apiKey, '/v1/orders?limit=200&status=all');
-  const prefix = `mf1.${commit8}.`;
+/** Reconcile global monotonic mf1.<any_commit8>.<n> sequence counter against venue order history. */
+export async function reconcileVenueSeq(baseUrl, apiKey, currentSeq) {
+  const page = await venueJson(baseUrl, apiKey, '/v1/orders?limit=500&status=all');
   let maxSeq = currentSeq;
   for (const ord of page?.items ?? []) {
     const cid = String(ord.client_order_id ?? '');
-    if (cid.startsWith(prefix)) {
-      const tail = Number(cid.slice(prefix.length));
+    const m = cid.match(ANY_MF1_TAG_RE);
+    if (m) {
+      const tail = Number(m[1]);
       if (Number.isInteger(tail) && tail > maxSeq) maxSeq = tail;
     }
   }
   return maxSeq;
 }
 
-/** Cancel any lingering open stock orders before submitting fresh rebalance slices. */
-async function cancelOpenStockOrders(baseUrl, apiKey) {
+/** Cancel open stock orders ONLY — triple-guarded to never touch the crypto BTC-USD resting bind order. */
+async function cancelOpenStockOrders(baseUrl, apiKey, bindMeta) {
   const openPage = await venueJson(baseUrl, apiKey, '/v1/orders?limit=100&status=open');
   for (const ord of openPage?.items ?? []) {
-    if (ord.asset_class === ASSET_CLASS && ord.id) {
+    if (isProtectedBindOrder(ord, bindMeta)) continue;
+    if (ord.id) {
       await venueJson(baseUrl, apiKey, `/v1/orders/${encodeURIComponent(ord.id)}`, {
         method: 'DELETE',
       }).catch(() => null);
@@ -140,78 +208,139 @@ async function cancelOpenStockOrders(baseUrl, apiKey) {
   }
 }
 
-function buildCollaredOrder({ clientOrderId, symbol, side, deltaNotional, heldQty, price, collarBps = 25 }) {
+/** Format quantity respecting instrument min_qty & integer-share rules (e.g. MSTU/SPYU min_qty = 1). */
+export function formatInstrumentQty(rawQty, meta) {
+  if (!(rawQty > 0)) return '0';
+  const decimals = meta?.qtyDecimals ?? 4;
+  const minQty = meta?.minQty ?? 0.0001;
+  if (decimals === 0) {
+    const whole = Math.floor(rawQty + 1e-9);
+    return whole >= minQty ? String(whole) : '0';
+  }
+  const factor = 10 ** decimals;
+  const truncated = Math.floor(rawQty * factor + 1e-9) / factor;
+  if (truncated < minQty) return '0';
+  return truncated.toFixed(decimals).replace(/\.?0+$/, '') || '0';
+}
+
+/** Build TWAP-sliced collared limit or urgent market order payload for a buy/sell rebalance action. */
+export function buildOrderSlices({
+  symbol,
+  side,
+  totalDeltaNotional,
+  heldQty,
+  heldQtyRaw,
+  price,
+  urgentMarket = false,
+  takesMarketOrders = true,
+  collarBps = 28,
+  maxSliceNotional = TWAP_CHILD_MAX_NOTIONAL,
+}) {
+  const meta = getInstrumentMeta(symbol);
+  const absNotional = Math.abs(totalDeltaNotional);
+  if (!(price > 0) || !(absNotional >= 25)) return [];
+
+  const sliceCount = Math.max(1, Math.min(8, Math.ceil(absNotional / maxSliceNotional)));
+  const payloads = [];
+
   if (side === 'buy') {
-    const limitPrice = (Math.ceil(price * (1 + collarBps / 10000) * 100) / 100).toFixed(2);
-    const rawQty = deltaNotional / Number(limitPrice);
-    const qty = rawQty.toFixed(4);
-    if (Number(qty) <= 0) return null;
-    return {
-      client_order_id: clientOrderId,
-      symbol,
-      asset_class: ASSET_CLASS,
-      side: 'buy',
-      type: 'limit',
-      qty,
-      limit_price: limitPrice,
-      time_in_force: TIME_IN_FORCE,
-    };
+    const limitPriceNum = Math.ceil(price * (1 + collarBps / 10000) * 100) / 100;
+    const limitPrice = limitPriceNum.toFixed(2);
+    const totalQtyNum = absNotional / limitPriceNum;
+    for (let i = 0; i < sliceCount; i++) {
+      const qtyStr = formatInstrumentQty(totalQtyNum / sliceCount, meta);
+      if (Number(qtyStr) <= 0) continue;
+      payloads.push({
+        symbol,
+        asset_class: ASSET_CLASS,
+        side: 'buy',
+        type: 'limit',
+        qty: qtyStr,
+        limit_price: limitPrice,
+        time_in_force: TIME_IN_FORCE,
+      });
+    }
+    return payloads;
   }
 
-  const desiredSellQty = Math.abs(deltaNotional) / price;
-  const closeAll = desiredSellQty >= heldQty * 0.96 || (heldQty - desiredSellQty) * price < 25;
-  const sellQty = closeAll ? heldQty : Math.min(heldQty, Number(desiredSellQty.toFixed(4)));
-  if (!(sellQty > 0)) return null;
+  // Sell side: distinguish full position close vs partial trim, accounting exact slice quantities
+  const desiredSellQty = absNotional / price;
+  const closeAll = desiredSellQty >= heldQty * 0.96 || (heldQty - desiredSellQty) * price < 35;
+  const targetTotalSellQty = closeAll ? heldQty : Math.min(heldQty, desiredSellQty);
+  if (!(targetTotalSellQty > 0)) return [];
 
-  if (closeAll) {
-    return {
-      client_order_id: clientOrderId,
-      symbol,
-      asset_class: ASSET_CLASS,
-      side: 'sell',
-      type: 'market',
-      qty: String(sellQty),
-      time_in_force: TIME_IN_FORCE,
-    };
-  }
-
+  const useMarket = urgentMarket && takesMarketOrders;
   const limitPrice = (Math.floor(price * (1 - collarBps / 10000) * 100) / 100).toFixed(2);
-  return {
-    client_order_id: clientOrderId,
-    symbol,
-    asset_class: ASSET_CLASS,
-    side: 'sell',
-    type: 'limit',
-    qty: sellQty.toFixed(4),
-    limit_price: limitPrice,
-    time_in_force: TIME_IN_FORCE,
-  };
+
+  if (sliceCount === 1 && closeAll) {
+    const exactQty = heldQtyRaw && Number(heldQtyRaw) > 0 ? String(heldQtyRaw) : formatInstrumentQty(heldQty, meta);
+    if (Number(exactQty) <= 0) return [];
+    return [
+      useMarket
+        ? {
+            symbol,
+            asset_class: ASSET_CLASS,
+            side: 'sell',
+            type: 'market',
+            qty: exactQty,
+            time_in_force: TIME_IN_FORCE,
+          }
+        : {
+            symbol,
+            asset_class: ASSET_CLASS,
+            side: 'sell',
+            type: 'limit',
+            qty: exactQty,
+            limit_price: limitPrice,
+            time_in_force: TIME_IN_FORCE,
+          },
+    ];
+  }
+
+  let allocated = 0;
+  for (let i = 0; i < sliceCount; i++) {
+    const isLast = i === sliceCount - 1;
+    const rawSlice = isLast ? Math.max(0, targetTotalSellQty - allocated) : targetTotalSellQty / sliceCount;
+    const qtyStr = formatInstrumentQty(rawSlice, meta);
+    const qtyNum = Number(qtyStr);
+    if (!(qtyNum > 0)) continue;
+    allocated += qtyNum;
+    payloads.push(
+      useMarket
+        ? {
+            symbol,
+            asset_class: ASSET_CLASS,
+            side: 'sell',
+            type: 'market',
+            qty: qtyStr,
+            time_in_force: TIME_IN_FORCE,
+          }
+        : {
+            symbol,
+            asset_class: ASSET_CLASS,
+            side: 'sell',
+            type: 'limit',
+            qty: qtyStr,
+            limit_price: limitPrice,
+            time_in_force: TIME_IN_FORCE,
+          },
+    );
+  }
+  return payloads;
 }
 
 export async function runCycle(ctx) {
-  const { baseUrl, apiKey, handle, commit8, dryRun, statePath, persisted, universe, riskConfig } = ctx;
+  const { baseUrl, apiKey, bindMeta, commit8, dryRun, statePath, persisted, riskConfig } = ctx;
 
-  let equity = Number(process.env.DRY_RUN_EQUITY ?? '100000');
-  let dailyRf = 0.00017;
-  let nyseRegularOpen = true;
-  let minutesToClose = 180;
+  let equity = Number(process.env.DRY_RUN_EQUITY ?? '100516');
+  let clockIso = process.env.DRY_RUN_TIME?.trim() || new Date().toISOString();
+  let nyseRegularOpen = dryRun;
+  let takesMarketOrders = true;
+  let minutesToClose = 240;
+  let minutesToNextOpen = null;
   let windowFills = persisted.ordersPlaced ?? 0;
   let taggedShare = 1.0;
   const positions = new Map();
-
-  const winSnap = await fetchWindowTelemetry(baseUrl, apiKey, handle);
-  if (winSnap) {
-    const latestRf = Number(winSnap.splits?.at(-1)?.rf ?? NaN);
-    if (Number.isFinite(latestRf) && latestRf >= 0) {
-      dailyRf = latestRf > 0.00005 ? latestRf : 0.00017;
-    }
-    if (winSnap.gates) {
-      windowFills = Number(winSnap.gates.window_fills ?? windowFills);
-      const acc = Number(winSnap.gates.orders_accepted ?? 0);
-      const tag = Number(winSnap.gates.tagged_orders ?? 0);
-      taggedShare = acc > 0 ? tag / acc : 1.0;
-    }
-  }
 
   if (apiKey) {
     const [clock, account, posPage] = await Promise.all([
@@ -219,143 +348,284 @@ export async function runCycle(ctx) {
       venueJson(baseUrl, apiKey, '/v1/account'),
       venueJson(baseUrl, apiKey, '/v1/positions'),
     ]);
-    equity = Number(account?.equity ?? 100000);
-    const stockClass = (clock?.classes ?? []).find((c) => c.asset_class === 'stock');
+    if (clock?.time) clockIso = clock.time;
+    equity = Number(account?.equity ?? equity);
+
+    const stockClass = (clock?.classes ?? []).find((c) => c.asset_class === ASSET_CLASS);
     nyseRegularOpen = Boolean(
       stockClass?.open && stockClass?.session === 'regular' && stockClass?.takes_limit_orders,
     );
+    takesMarketOrders = Boolean(stockClass?.takes_market_orders);
     if (stockClass?.next_close && clock?.time) {
       minutesToClose = (Date.parse(stockClass.next_close) - Date.parse(clock.time)) / 60000;
     }
+    if (stockClass?.next_open && clock?.time) {
+      minutesToNextOpen = (Date.parse(stockClass.next_open) - Date.parse(clock.time)) / 60000;
+    }
+
     for (const p of posPage?.items ?? []) {
-      if (p.asset_class === ASSET_CLASS) {
-        positions.set(String(p.symbol), {
-          qty: Number(p.qty ?? 0),
-          markPrice: p.mark_price != null ? Number(p.mark_price) : null,
-        });
+      if (p.asset_class === ASSET_CLASS && p.symbol !== 'BTC-USD') {
+        const qtyNum = Number(p.qty ?? 0);
+        if (qtyNum > 0) {
+          positions.set(String(p.symbol), {
+            qty: qtyNum,
+            rawQty: String(p.qty),
+            avgCost: Number(p.avg_cost ?? 0),
+            markPrice: p.mark_price != null ? Number(p.mark_price) : null,
+          });
+        }
       }
     }
   }
 
-  const todayKey = new Date().toISOString().slice(0, 10);
-  if (persisted.currentDay !== todayKey || !(persisted.dayOpenEquity > 0)) {
-    persisted.currentDay = todayKey;
-    persisted.dayOpenEquity = equity;
+  const winSnap = await fetchWindowTelemetry(baseUrl, apiKey, bindMeta.handle);
+  if (winSnap?.gates) {
+    windowFills = Number(winSnap.gates.window_fills ?? windowFills);
+    const acc = Number(winSnap.gates.orders_accepted ?? 0);
+    const tag = Number(winSnap.gates.tagged_orders ?? 0);
+    taggedShare = acc > 0 ? tag / acc : 1.0;
   }
+
+  const { nyDay, minutesSinceRegularOpen } = getNewYorkSessionClock(clockIso);
+  const minutesSinceOpen = dryRun && process.env.DRY_RUN_MIN_SINCE_OPEN
+    ? Number(process.env.DRY_RUN_MIN_SINCE_OPEN)
+    : Math.max(0, minutesSinceRegularOpen);
+
   if (equity > persisted.peakEquity) {
     persisted.peakEquity = equity;
   }
 
+  // Initialize or roll daily intraday bracket state on each new NY trading session
+  if (!persisted.dayBracket || persisted.dayBracket.day !== nyDay) {
+    // Only lock dayOpenEquity once NYSE regular session opens (or in dryRun)
+    if (nyseRegularOpen || dryRun) {
+      persisted.dayBracket = createFreshDayBracket(nyDay, equity);
+    }
+  }
+
+  // Off-hours sleep path: skip external quote scraping while NYSE is closed to keep API load near zero
+  if (!nyseRegularOpen && !dryRun && process.env.FORCE_QUOTE_EVAL !== '1') {
+    const nextOpenDesc =
+      minutesToNextOpen !== null ? `${(minutesToNextOpen / 60).toFixed(2)}h` : 'unknown';
+    console.log(
+      `[${clockIso}] NYSE closed (nyDay=${nyDay}, nextOpen=${nextOpenDesc}, equity=$${equity.toFixed(2)}, ` +
+        `openStockPositions=${positions.size}, fills=${windowFills}, tagShare=${(taggedShare * 100).toFixed(0)}%); sleeping.`,
+    );
+    savePersistedState(statePath, persisted);
+    return {
+      nyseRegularOpen,
+      minutesToNextOpen,
+      mode: 'market_closed_idle',
+      plannedOrders: [],
+      executed: [],
+    };
+  }
+
+  if (!persisted.dayBracket) {
+    persisted.dayBracket = createFreshDayBracket(nyDay, equity);
+  }
+
+  // Update daily hard stop (-0.95%) and 4-tier intraday profit-lock ratchet
+  persisted.dayBracket = updateIntradayBracketState(persisted.dayBracket, equity, riskConfig);
+
+  // Build active universe including any legacy v1 positions held in account for smooth Day-3 unwind
+  const universe = buildActiveUniverse([...positions.keys()]);
   const snapshots = await fetchUniverseSnapshot(universe);
   if (snapshots.size < 6) {
     throw new Error(`Insufficient live market quotes (${snapshots.size} symbols resolved)`);
   }
 
-  const { regime, signals } = evaluateUniverseSignals(snapshots, dailyRf);
-  const plan = buildTargetPortfolio({
-    signals,
+  const sigEval = evaluateLeveredPairSignals(
     snapshots,
-    regime,
-    equity,
-    peakEquity: persisted.peakEquity,
-    dayOpenEquity: persisted.dayOpenEquity,
-    dailyRf,
+    persisted.dayBracket.openingRanges ?? {},
+    riskConfig.openingRangeMinutes,
+  );
+  persisted.dayBracket.openingRanges = sigEval.openingRanges;
+
+  // Check per-position -1.80% hard stops & trailing peak givebacks
+  const posStopEval = evaluateOpenPositionStops({
+    positions,
+    snapshots,
+    pairSignals: sigEval.pairSignals,
+    dayState: persisted.dayBracket,
+    config: riskConfig,
+  });
+  persisted.dayBracket = posStopEval.dayState;
+
+  const plan = buildLeveredBracketPortfolio({
+    pairSignals: sigEval.pairSignals,
+    snapshots,
+    positions,
+    dayState: persisted.dayBracket,
+    todayKey: nyDay,
+    minutesSinceOpen,
+    minutesToClose,
     config: riskConfig,
   });
 
-  // Tighten active deadband slightly while window_fills < 12 so the >=10 fills gate is cleared early
-  const effectiveActiveBand =
-    windowFills < 12 ? Math.min(riskConfig.activeRebalanceBand, 0.006) : riskConfig.activeRebalanceBand;
+  const eodFlatten = shouldFlattenForClose({ todayKey: nyDay, minutesToClose, config: riskConfig });
+  const urgentFlatten = Boolean(persisted.dayBracket.dailyHalted || eodFlatten);
 
-  // Construct cost-aware rebalance trades with TWAP child-slicing above $14,000 notional
-  const plannedOrders = [];
-  for (const meta of universe) {
-    const { symbol, tier } = meta;
+  // Wait 60 seconds after regular open (14:31Z+) before unwinding legacy v1 holdings so opening quotes stabilize
+  const canUnwindLegacy = dryRun || urgentFlatten || minutesSinceOpen >= 1.0;
+
+  const rawActions = [];
+
+  // 1. Exit any held stock positions whose targetWeight === 0 (legacy v1 holdings, stopped positions, or EOD/bracket flatten)
+  for (const [symbol, pos] of positions.entries()) {
+    const targetWeight = posStopEval.triggeredExits.has(symbol)
+      ? 0
+      : (plan.targetWeights.get(symbol) ?? 0);
     const snap = snapshots.get(symbol);
-    if (!snap) continue;
-    const targetWeight = plan.targetWeights.get(symbol) ?? 0;
-    const held = positions.get(symbol)?.qty ?? 0;
-    const currentVal = held * snap.price;
+    const price = snap?.price ?? pos.markPrice ?? pos.avgCost;
+    if (!(price > 0) || !(pos.qty > 0)) continue;
+
+    const isLegacy = getInstrumentMeta(symbol).tier === 'legacy';
+    if (isLegacy && !canUnwindLegacy) continue;
+
+    const currentVal = pos.qty * price;
     const currentWeight = equity > 0 ? currentVal / equity : 0;
     const weightDiff = targetWeight - currentWeight;
 
-    const band = tier === 'reserve' ? riskConfig.reserveRebalanceBand : effectiveActiveBand;
-    const shouldTrade =
-      (targetWeight === 0 && held > 0 && currentVal >= 15) ||
-      (Math.abs(weightDiff) >= band && Math.abs(weightDiff * equity) >= 150);
-
-    if (!shouldTrade) continue;
-    const totalDelta = weightDiff * equity;
-    const slices =
-      weightDiff > 0 && Math.abs(totalDelta) > TWAP_CHILD_MAX_NOTIONAL
-        ? Math.min(2, Math.ceil(Math.abs(totalDelta) / TWAP_CHILD_MAX_NOTIONAL))
-        : 1;
-    for (let s = 0; s < slices; s++) {
-      plannedOrders.push({
+    if (targetWeight === 0 && currentVal >= 15) {
+      rawActions.push({
         symbol,
-        tier,
-        side: weightDiff > 0 ? 'buy' : 'sell',
-        targetWeight,
+        tier: isLegacy ? 'legacy_unwind' : 'bracket_exit',
+        side: 'sell',
         currentWeight,
-        deltaNotional: totalDelta / slices,
-        heldQty: held,
-        price: snap.price,
-        sliceIndex: s + 1,
-        sliceTotal: slices,
+        targetWeight: 0,
+        deltaNotional: -currentVal,
+        heldQty: pos.qty,
+        heldQtyRaw: pos.rawQty,
+        price,
+        urgent: urgentFlatten || posStopEval.triggeredExits.has(symbol),
+      });
+    } else if (
+      targetWeight > 0 &&
+      weightDiff < -riskConfig.rebalanceWeightBand &&
+      Math.abs(weightDiff * equity) >= 500
+    ) {
+      rawActions.push({
+        symbol,
+        tier: 'bracket_trim',
+        side: 'sell',
+        currentWeight,
+        targetWeight,
+        deltaNotional: weightDiff * equity,
+        heldQty: pos.qty,
+        heldQtyRaw: pos.rawQty,
+        price,
+        urgent: false,
       });
     }
   }
 
-  // Sells before buys so cash & buying power stay clean
-  plannedOrders.sort((a, b) =>
-    a.side === b.side ? Math.abs(b.deltaNotional) - Math.abs(a.deltaNotional) : a.side === 'sell' ? -1 : 1,
+  // 2. Enter or scale up target levered Bull/Bear breakout positions
+  if (!urgentFlatten) {
+    for (const [symbol, targetWeight] of plan.targetWeights.entries()) {
+      if (!(targetWeight > 0) || posStopEval.triggeredExits.has(symbol)) continue;
+      const snap = snapshots.get(symbol);
+      if (!snap || !(snap.price > 0)) continue;
+      const held = positions.get(symbol)?.qty ?? 0;
+      const currentVal = held * snap.price;
+      const currentWeight = equity > 0 ? currentVal / equity : 0;
+      const weightDiff = targetWeight - currentWeight;
+
+      if (weightDiff >= riskConfig.rebalanceWeightBand && weightDiff * equity >= 500) {
+        rawActions.push({
+          symbol,
+          tier: snap.tier,
+          side: 'buy',
+          currentWeight,
+          targetWeight,
+          deltaNotional: weightDiff * equity,
+          heldQty: held,
+          heldQtyRaw: null,
+          price: snap.price,
+          urgent: false,
+        });
+      }
+    }
+  }
+
+  // Sells always execute before buys to release cash & Reg-T buying power cleanly
+  rawActions.sort((a, b) =>
+    a.side === b.side
+      ? Math.abs(b.deltaNotional) - Math.abs(a.deltaNotional)
+      : a.side === 'sell'
+        ? -1
+        : 1,
   );
 
+  // Expand actions into TWAP child order payloads (<= $11,500 per order)
+  const plannedOrders = [];
+  for (const act of rawActions) {
+    const slices = buildOrderSlices({
+      symbol: act.symbol,
+      side: act.side,
+      totalDeltaNotional: act.deltaNotional,
+      heldQty: act.heldQty,
+      heldQtyRaw: act.heldQtyRaw,
+      price: act.price,
+      urgentMarket: act.urgent,
+      takesMarketOrders,
+    });
+    slices.forEach((payload, idx) => {
+      plannedOrders.push({
+        ...act,
+        payload,
+        sliceIndex: idx + 1,
+        sliceTotal: slices.length,
+      });
+    });
+  }
+
+  const bState = persisted.dayBracket;
+  const floorStr =
+    bState.lockedFloorPnl !== null ? `+${(bState.lockedFloorPnl * 100).toFixed(2)}%` : 'none';
   console.log(
-    `[${new Date().toISOString()}] regime=${regime.regime} breadth=${(regime.breadth * 100).toFixed(0)}% ` +
-      `volStress=${regime.volStress.toFixed(2)} rf=${(dailyRf * 10000).toFixed(2)}bps/d equity=$${equity.toFixed(2)} ` +
-      `active=${(plan.activeWeightSum * 100).toFixed(1)}% reserve=${(plan.reserveWeightSum * 100).toFixed(1)}% ` +
-      `cash=${(plan.cashWeight * 100).toFixed(1)}% estVol=${(plan.estPortfolioAnnVol * 100).toFixed(2)}% ` +
-      `projMPPM10=${(plan.projectedMppm10 * 100).toFixed(2)}% fills=${windowFills} tagShare=${(taggedShare * 100).toFixed(0)}% ` +
-      `orders=${plannedOrders.length} dryRun=${dryRun}`,
+    `[${clockIso}] mode=${plan.mode} (${plan.reason}) dayPnl=${(bState.dayPnlFrac * 100).toFixed(2)}% ` +
+      `peak=${(bState.peakDayPnl * 100).toFixed(2)}% floor=${floorStr} halted=${bState.dailyHalted} ` +
+      `equity=$${equity.toFixed(2)} grossTgt=${(plan.grossWeight * 100).toFixed(1)}% ` +
+      `minOpen=${minutesSinceOpen.toFixed(1)}m minClose=${minutesToClose.toFixed(1)}m ` +
+      `fills=${windowFills} tag=${(taggedShare * 100).toFixed(0)}% orders=${plannedOrders.length} dryRun=${dryRun}`,
   );
 
   if (dryRun) {
+    for (const ps of sigEval.pairSignals.slice(0, 4)) {
+      console.log(
+        `  [SIGNAL] ${ps.pairId.padEnd(10)} drv=${ps.driver.padEnd(4)} dir=${ps.direction.padEnd(4)} ` +
+          `conv=${ps.conviction.toFixed(2)} sym=${String(ps.chosenSymbol ?? '-').padEnd(5)} ` +
+          `vwapZ=${ps.driverVwapZ.toFixed(2)} orReady=${ps.orReady} spr=${ps.tradeSpreadBps?.toFixed(1) ?? '-'}bps`,
+      );
+    }
     for (const o of plannedOrders) {
       const sliceTag = o.sliceTotal > 1 ? ` [${o.sliceIndex}/${o.sliceTotal}]` : '';
       console.log(
-        `  [DRY-RUN] ${o.side.toUpperCase().padEnd(4)} ${o.symbol.padEnd(5)} (${o.tier.padEnd(7)}) ` +
-          `px=$${o.price.toFixed(2)} cur=${(o.currentWeight * 100).toFixed(2)}% -> tgt=${(o.targetWeight * 100).toFixed(2)}% ` +
-          `delta=$${o.deltaNotional.toFixed(2)}${sliceTag}`,
+        `  [DRY-RUN] ${o.side.toUpperCase().padEnd(4)} ${o.symbol.padEnd(5)} (${o.tier.padEnd(13)}) ` +
+          `qty=${o.payload.qty} ${o.payload.type}${o.payload.limit_price ? '@' + o.payload.limit_price : ''} ` +
+          `cur=${(o.currentWeight * 100).toFixed(1)}%->tgt=${(o.targetWeight * 100).toFixed(1)}%${sliceTag}`,
       );
     }
-    return { regime, plan, plannedOrders, executed: [] };
+    return { nyseRegularOpen, minutesToNextOpen, mode: plan.mode, plan, plannedOrders, executed: [] };
   }
 
-  if (!nyseRegularOpen || minutesToClose < 3) {
-    console.log(
-      `[${new Date().toISOString()}] NYSE regular session inactive or closing soon (open=${nyseRegularOpen}, minToClose=${minutesToClose.toFixed(1)}); holding.`,
-    );
+  if (!nyseRegularOpen || minutesToClose < 0.5) {
     savePersistedState(statePath, persisted);
-    return { regime, plan, plannedOrders, executed: [] };
+    return { nyseRegularOpen, minutesToNextOpen, mode: plan.mode, plan, plannedOrders, executed: [] };
   }
 
-  await cancelOpenStockOrders(baseUrl, apiKey);
+  await cancelOpenStockOrders(baseUrl, apiKey, bindMeta);
 
   const executed = [];
   for (let idx = 0; idx < plannedOrders.length; idx++) {
     const item = plannedOrders[idx];
     const nextSeq = persisted.seq + 1;
     const clientOrderId = `mf1.${commit8}.${nextSeq}`;
-    const req = buildCollaredOrder({
-      clientOrderId,
-      symbol: item.symbol,
-      side: item.side,
-      deltaNotional: item.deltaNotional,
-      heldQty: item.heldQty,
-      price: item.price,
-    });
-    if (!req) continue;
+    const req = {
+      client_order_id: clientOrderId,
+      ...item.payload,
+    };
 
     persisted.seq = nextSeq;
     savePersistedState(statePath, persisted);
@@ -365,6 +635,14 @@ export async function runCycle(ctx) {
       body: JSON.stringify(req),
     });
     persisted.ordersPlaced += 1;
+
+    // Record initial entry baseline for per-position stop tracking
+    if (req.side === 'buy') {
+      persisted.dayBracket.positionEntries[req.symbol] = persisted.dayBracket.positionEntries[req.symbol] ?? {
+        entryPrice: item.price,
+        peakPrice: item.price,
+      };
+    }
     savePersistedState(statePath, persisted);
 
     const ordId = accepted?.receipt?.order_id ?? accepted?.order?.id ?? '';
@@ -375,12 +653,13 @@ export async function runCycle(ctx) {
     );
     executed.push({ clientOrderId, ordId, status, symbol: req.symbol, side: req.side, qty: req.qty });
 
-    if (item.sliceTotal > 1 && idx + 1 < plannedOrders.length) {
-      await new Promise((r) => setTimeout(r, 1200));
+    if (idx + 1 < plannedOrders.length) {
+      await new Promise((r) => setTimeout(r, 850));
     }
   }
 
-  return { regime, plan, plannedOrders, executed };
+  savePersistedState(statePath, persisted);
+  return { nyseRegularOpen, minutesToNextOpen, mode: plan.mode, plan, plannedOrders, executed };
 }
 
 async function main() {
@@ -397,42 +676,51 @@ async function main() {
     }
   }
 
-  const pollSec = Math.max(30, Number(process.env.POLL_INTERVAL_SEC ?? '240'));
+  const activePollSec = Math.max(10, Number(process.env.ACTIVE_POLL_SEC ?? '20'));
+  const idlePollSec = Math.max(30, Number(process.env.POLL_INTERVAL_SEC ?? '240'));
   const statePath = resolve(
     process.env.BOT_STATE_FILE?.trim() || join(homedir(), '.predicted-stocks-week-01-state.json'),
   );
+  const bindMeta = resolveBindMetadata();
   const persisted = loadPersistedState(statePath, commit8);
 
   if (apiKey && !dryRun) {
-    persisted.seq = await reconcileVenueSeq(baseUrl, apiKey, commit8, persisted.seq);
+    persisted.seq = await reconcileVenueSeq(baseUrl, apiKey, persisted.seq);
     savePersistedState(statePath, persisted);
   }
 
-  const handle = resolveBoundHandle();
   const ctx = {
     baseUrl,
     apiKey,
-    handle,
+    bindMeta,
     commit8,
     dryRun,
     statePath,
     persisted,
-    universe: DEFAULT_UNIVERSE,
     riskConfig: DEFAULT_RISK_CONFIG,
   };
 
   console.log(
-    `Meridian Equity Alpha started (handle=@${handle || 'unbound'}, dryRun=${dryRun}, once=${runOnce}, commit8=${commit8}, seq=${persisted.seq}, poll=${pollSec}s)`,
+    `Meridian Equity Alpha v2 started (handle=@${bindMeta.handle || 'unbound'}, dryRun=${dryRun}, once=${runOnce}, ` +
+      `commit8=${commit8}, seq=${persisted.seq}, activePoll=${activePollSec}s, idlePoll=${idlePollSec}s)`,
   );
 
   while (true) {
+    let sleepSec = idlePollSec;
     try {
-      await runCycle(ctx);
+      const outcome = await runCycle(ctx);
+      sleepSec = computeAdaptiveSleepSec({
+        nyseRegularOpen: outcome.nyseRegularOpen,
+        minutesToNextOpen: outcome.minutesToNextOpen,
+        activePollSec,
+        idlePollSec,
+      });
     } catch (err) {
       console.error(`[${new Date().toISOString()}] cycle error: ${err.message}`);
+      sleepSec = 30;
     }
     if (runOnce) break;
-    await new Promise((r) => setTimeout(r, pollSec * 1000));
+    await new Promise((r) => setTimeout(r, sleepSec * 1000));
   }
 }
 

@@ -4,47 +4,50 @@
 [![rank](https://make.fun/badge/predicted-stocks-week-01/Past-Tang/predicted-stocks-week-01/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
 [![reward](https://make.fun/badge/predicted-stocks-week-01/Past-Tang/predicted-stocks-week-01/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
 
-Autonomous low-volatility multi-factor US equities trading engine built for [make.fun — Race a live US equities bot on predicted.gg for a week (`predicted-stocks-week-01`)](https://make.fun/bounty/predicted-stocks-week-01?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01) across five regular NYSE trading sessions on **predicted.gg**, ranked by annualized Manipulation-Proof Performance Measure $\text{MPPM}(\gamma = 10)$ with exact ties broken by lower `max_drawdown`.
+Autonomous intraday US equities trading engine built for [make.fun — Race a live US equities bot on predicted.gg for a week (`predicted-stocks-week-01`)](https://make.fun/bounty/predicted-stocks-week-01?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01) across five regular NYSE trading sessions on **predicted.gg**, ranked by annualized Manipulation-Proof Performance Measure $\text{MPPM}(\gamma = 10)$ with exact ties broken by lower `max_drawdown`.
 
-## Quantitative Design for $\text{MPPM}(\gamma = 10)$
+## Quantitative Architecture (`v2` — Intraday Levered Opening-Range + VWAP Bracket Engine)
 
-The sealed competition scorer ranks entries over the five NYSE trading-day splits ($T = 5$, $252$ trading days/year) via Goetzmann, Ingersoll, Spiegel, and Welch (2007):
+The sealed competition scorer evaluates entries over the five NYSE **daily close-to-close splits** ($T = 5$, $252$ trading days/year) via Goetzmann, Ingersoll, Spiegel, and Welch (2007):
 
 $$\text{MPPM}(\gamma = 10) = -\frac{252}{9} \ln \left( \frac{1}{T} \sum_{t=1}^{T} \left( \frac{1 + r_t}{1 + rf_t} \right)^{-9} \right) \approx 252 \left[ \bar{x} - 5 s_x^2 + \frac{55}{3} m_{3,x} - \frac{165}{2} m_{4,x} \right]$$
 
-where $1 + x_t = (1 + r_t)/(1 + rf_t)$ denotes the daily gross excess return over the risk-free split benchmark $rf_t$. At relative risk aversion $\gamma = 10$, optimal Merton-Kelly portfolio volatility for an annualized Information Ratio $\text{IR}$ is $\sigma_{\text{ann}}^* = \text{IR} / 10 \approx 6.5\%\text{--}7.5\%$ ($\sigma_d^* \approx 40\text{--}47\text{ bps/day}$), whereas high-beta or concentrated single-stock bets suffer a quadratic $5\sigma^2$ variance penalty and severe $-9$ power-mean left-tail convexity.
+Because both $\text{MPPM}(\gamma = 10)$ and `AgentWindowSummary.max_drawdown` depend strictly on **daily close-to-close returns** $r_t = (\text{close\_equity}_t / \text{open\_equity}_t) - 1$, intraday skewness shaping dominates passive overnight holding: truncating negative intraday excursions via a tight daily stop-loss while locking positive intraday momentum bursts into cash before the closing bell produces positively skewed daily splits ($m_{3,x} > 0$, zero overnight gap exposure, and near-zero daily-close `max_drawdown`).
 
-**Meridian Equity Alpha** is engineered directly around the $\text{MPPM}(\gamma = 10)$ objective:
-
-1. **Eliminating Uninvested Cash Drag via Zero-Variance T-Bill Carry (`SGOV` + `BIL` + `BOXX`)**:
-   Uninvested USD cash on `predicted.gg` accrues $0\%$ interest while the window benchmark deducts daily risk-free return $rf_t > 0$ ($\approx -4.28\%$ annualized `MPPM` drag on flat cash). Idle non-active equity capital (up to $68\%$ gross reserve, keeping a $5\%$ cash settlement buffer) is allocated across three ultra-liquid US Treasury / Box-spread ETFs (`SGOV`, `BIL`, and `BOXX` — all `asset_class: "stock"` and past their December ex-dividend dates) with an $8\%$ no-churn deadband so reserve capital harvests 7 calendar days of risk-free carry across the holiday window for ~1 bp one-time entry cost.
-2. **Multi-Source Consensus US Equity Feed (`src/feeds.mjs`)**:
-   Aggregates Yahoo Finance v8 historical (`1d`) and intraday (`5m`) OHLCV (`query1` + `query2` automatic edge failover with retry backoff), CNBC Real-Time Batch SIP quotes (including trading halt and ex-dividend day guards), and Nasdaq official real-time quote fallback into median consensus prices across a 17-instrument universe.
-3. **Yang-Zhang Volatility + Multi-Horizon Momentum + Intraday VWAP / Wilder RSI-14 Timing (`src/signals.mjs`)**:
-   Estimates drift-independent Yang-Zhang (2000) OHLC + 5-minute realized intraday volatility, and blends 5d/10d/20d/EMA-crossover trend, cross-sectional relative strength, and intraday session VWAP pullback + Wilder RSI-14 mean-reversion across 14 active instruments (`USMV`, `SPLV`, `QUAL`, `SPY`, `QQQ`, `GLD`, `IEF`, `XLK`, `XLF`, `XLV`, `XLP`, `AAPL`, `MSFT`, `NVDA`), gated by an EMA-10/EMA-20 market breadth & volatility-stress regime detector.
-4. **Shrunk Covariance Volatility Targeting, Diversification Bonus & 3-Tier Drawdown Brake (`src/risk.mjs`)**:
-   Sizes active positions via fractional-Kelly $\gamma = 10$ weights boosted by low/negative SPY correlation (`GLD`, `IEF`, `USMV`), scales the active book using a shrunk empirical correlation matrix to target `6.8%` annualized volatility (`~0.43%` daily portfolio std dev), and enforces a 3-tier intraday / peak-to-trough drawdown brake to protect both $\text{MPPM}(\gamma = 10)$ and `max_drawdown`.
-5. **Live Window Telemetry, TWAP Child-Slicing & Idempotent Execution (`src/bot.mjs`)**:
-   Reads live `rf` and hard-gate counters (`window_fills`, `tagged_orders / orders_accepted`) from `/v1/agents/{handle}/window`, slices large allocations (`> $14,000`) into TWAP collared-limit child orders to stay below venue `volume_cap` and clear `window_fills >= 10` immediately on Day 1, retries idempotently on `503 signing_unavailable` key rotations, and persists sequence state outside the repository.
+1. **Symmetric Bull / Bear Leveraged ETF Pair Universe (`src/feeds.mjs`)**:
+   Monitors 6 orthogonal underlying drivers (`QQQ`, `SOXX`, `SPY`, `IWM`, `NVDA`, and `MSTR` + 24/7 `BTC-USD` lead) mapped to ultra-liquid `ALPACA_SIP` leveraged Bull (`TQQQ`, `SOXL`, `SPXL`, `TNA`, `NVDL`, `BITX`/`MSTU`) and Bear (`SQQQ`, `SOXS`, `SPXS`, `TZA`, `NVD`, `MSTZ`) ETFs. Combines Yahoo Finance v8 (`1m`, `5m`, and cached `1d` OHLCV across `query1`/`query2` edges), CNBC Real-Time Batch SIP quotes (halt & ex-dividend guards), and Nasdaq live NBBO bid/ask quotes (`<= 35 bps` entry spread filter).
+2. **12-Minute Opening-Range Breakout (ORB) + Session VWAP Alignment (`src/signals.mjs`)**:
+   Observes the `09:30–09:42 EST` Opening Range before entering new levered positions, then ranks directional Bull/Bear breakouts confirmed by Session VWAP distance, 5m/15m EMA slope, Yang-Zhang (2000) OHLC volatility normalization, and cross-index tape breadth.
+3. **4-Tier Monotonic Profit-Lock Ratchet & `-0.95%` Hard Daily Stop (`src/risk.mjs`)**:
+   - **Hard Daily Stop-Loss (`-0.95%` vs `dayOpenEquity`)**: Immediately flattens 100% to USD cash for the session, preventing `-9` power-mean left-tail blowups.
+   - **Tiered Intraday Profit-Lock Ratchet**: Arms at `+1.30%` (locks `+0.75%` floor), `+2.40%` (trails `peak - 0.55%`), `+3.60%` (trails `peak - 0.45%`), and `+5.20%` (locks full daily target into cash).
+   - **Per-Position Stop & Churn Control**: Cuts individual laggards at `-1.80%` from entry or VWAP breakdown (`max 2` re-entries/day).
+4. **Adaptive Dual-Cadence Daemon, Legacy Unwind & Dynamic EOD Flatten (`src/bot.mjs`)**:
+   - Polls every **`20s`** during active NYSE regular hours (and pre-open countdown) and **`240s`** off-hours/weekends/holidays (skipping external quote scraping while closed).
+   - Dynamically reads `/v1/clock.next_close` to unwind legacy `1x`/T-bill holdings after `14:31Z` (triple-guarded so the resting `BTC-USD` `$1` GTC bind order is never touched) and flattens 100% to USD cash `10m` before close (`15m` on `2026-12-30` ahead of the deadline), TWAP-slicing orders `<= $11,500` with integer-share awareness (`MSTU` `min_qty=1`) and global monotonic `mf1.<commit8>.<seq>` persistence.
 
 ## Repository Layout
 
 - `main.ts` — Offline Node 22 sandbox entrypoint (`program/v1`, `env_secrets: false`, zero network); copies root `PREDICTED.json` byte-identically to `/output/PREDICTED.json`.
-- `PREDICTED.json` — Signed bind-by-receipt file linking `@meridian-equity-alpha` via a 24/7 far-below-touch resting `BTC-USD` `$1.00` GTC limit order (`out_of_class_fills == 0`).
+- `PREDICTED.json` — Signed bind-by-receipt file linking `@meridian-equity-alpha` (`ord_foef2ovcbujrg76fshhe5qokgy`, resting `BTC-USD` `$1.00` GTC buy).
 - `src/bind.mjs` — Deterministic `mf1:<40-char base32>` bind nonce & order helper.
-- `src/feeds.mjs` — Multi-source live US equity & ETF quote/OHLCV ingestion with cross-source outlier filtering.
-- `src/signals.mjs` — Yang-Zhang OHLC + 5-minute realized intraday volatility, Wilder RSI-14, session VWAP, and EMA-breadth regime-aware alpha signals.
-- `src/risk.mjs` — $\gamma = 10$ fractional-Kelly sizing, shrunk covariance volatility targeting, and 3-tier drawdown brake.
-- `src/bot.mjs` — Live NYSE trading daemon with `/v1/clock` session gating, venue order sequence reconciliation, collared limit execution, and persistent state outside the repository.
+- `src/feeds.mjs` — Multi-source 1m/5m/1d OHLCV & live NBBO bid/ask spread ingestion across leveraged Bull/Bear pairs.
+- `src/signals.mjs` — 12-minute Opening-Range Breakout, Session VWAP, Yang-Zhang volatility, and tape-breadth alpha engine.
+- `src/risk.mjs` — `-0.95%` daily stop, 4-tier profit-lock ratchet, per-position stop, and conviction-weighted sizer.
+- `src/bot.mjs` — Dual-cadence (`20s`/`240s`) NYSE daemon, legacy unwind, TWAP slicer, and atomic state persistence.
+- `test/v2-engine.test.mjs` — Offline unit test suite covering bracket ratchets, bind protection, `seq` rotation, and sizing.
 
-## Running Live & Dry-Run
+## Verification & Daemon Usage
 
 ```bash
-# Live dry-run against real-time NYSE market feeds (no orders sent):
+# Run offline unit tests:
+npm test
+
+# Live dry-run against real-time market feeds (no orders sent):
 DRY_RUN=1 ONCE=1 node src/bot.mjs
 
-# Production live daemon after submission (using submitted 8-char commit prefix):
-CT_API_KEY=... RACE_COMMIT8=<commit8> POLL_INTERVAL_SEC=240 node src/bot.mjs
+# Production dual-cadence daemon (20s active NYSE / 240s off-hours):
+CT_API_KEY=... RACE_COMMIT8=<commit8> ACTIVE_POLL_SEC=20 POLL_INTERVAL_SEC=240 node src/bot.mjs
 ```
 
 ## License
