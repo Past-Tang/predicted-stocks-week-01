@@ -1,130 +1,70 @@
-// Multi-source US equity & leveraged ETF market data engine (Node 22+, stdlib only).
+// Multi-source 1x US large-cap & index market data engine (Node 22+, stdlib only).
+// Strictly 1x unlevered equities & ETFs (zero 2x/3x leveraged ETF whipsaw exposure).
 // Combines Yahoo Finance v8 1m/5m/1d OHLCV (query1 + query2 edge failover with 1d caching),
-// CNBC Real-Time Batch SIP quotes (with halt & ex-dividend guards), and Nasdaq official
-// real-time NBBO bid/ask spread quotes for intraday MPPM(gamma=10) execution.
+// CNBC Real-Time Batch SIP quotes (halt & ex-dividend guards), and Nasdaq live NBBO bid/ask spreads.
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-// Orthogonal Bull/Bear leveraged ETF pairs & underlying index/equity drivers on predicted.gg (ALPACA_SIP)
-export const LEVERED_PAIRS = [
-  {
-    id: 'nasdaq100',
-    driver: 'QQQ',
-    driverKind: 'etf',
-    bull: { symbol: 'TQQQ', leverage: 3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.50 },
-    bear: { symbol: 'SQQQ', leverage: -3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.48 },
-  },
-  {
-    id: 'semis',
-    driver: 'SOXX',
-    driverKind: 'etf',
-    bull: { symbol: 'SOXL', leverage: 3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.48 },
-    bear: { symbol: 'SOXS', leverage: -3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.45 },
-  },
-  {
-    id: 'sp500',
-    driver: 'SPY',
-    driverKind: 'etf',
-    bull: { symbol: 'SPXL', leverage: 3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.48 },
-    altBull: { symbol: 'UPRO', leverage: 3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.48 },
-    bear: { symbol: 'SPXS', leverage: -3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.45 },
-    altBear: { symbol: 'SPXU', leverage: -3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.45 },
-  },
-  {
-    id: 'smallcap',
-    driver: 'IWM',
-    driverKind: 'etf',
-    bull: { symbol: 'TNA', leverage: 3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.38 },
-    bear: { symbol: 'TZA', leverage: -3, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.36 },
-  },
-  {
-    id: 'nvidia',
-    driver: 'NVDA',
-    driverKind: 'stocks',
-    bull: { symbol: 'NVDL', leverage: 2, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.38 },
-    bear: { symbol: 'NVD', leverage: -2, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.30 },
-  },
-  {
-    id: 'btc_proxy',
-    driver: 'MSTR',
-    driverKind: 'stocks',
-    leadSymbol: 'BTC-USD',
-    bull: { symbol: 'BITX', leverage: 2, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.36 },
-    altBull: { symbol: 'MSTU', leverage: 2, kind: 'etf', qtyDecimals: 0, minQty: 1, maxWeight: 0.34 },
-    bear: { symbol: 'MSTZ', leverage: -2, kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.34 },
-  },
+// Verified 1x unlevered US large-cap & ETF universe on predicted.gg (ALPACA_SIP, min_qty = 1e-9)
+export const V3_UNIVERSE = [
+  // Broad 1x US Index ETFs (share BROAD_US_INDEX bucket so SPY & QQQ never double-stack 0.93-corr index beta)
+  { symbol: 'SPY', tier: 'index', bucket: 'BROAD_US_INDEX', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  { symbol: 'QQQ', tier: 'index', bucket: 'BROAD_US_INDEX', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  // Liquid 1x Mega-Cap US Equities (grouped by correlation bucket so max 1 per bucket is held)
+  { symbol: 'NVDA', tier: 'megacap', bucket: 'SEMIS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.065 },
+  { symbol: 'AVGO', tier: 'megacap', bucket: 'SEMIS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.065 },
+  { symbol: 'AAPL', tier: 'megacap', bucket: 'CONSUMER_TECH', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  { symbol: 'MSFT', tier: 'megacap', bucket: 'ENTERPRISE_CLOUD', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  { symbol: 'AMZN', tier: 'megacap', bucket: 'ECOMMERCE_CLOUD', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.068 },
+  { symbol: 'META', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.065 },
+  { symbol: 'GOOGL', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.068 },
+  // Orthogonal 1x Macro Haven ETFs
+  { symbol: 'GLD', tier: 'macro', bucket: 'MACRO_GOLD', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  { symbol: 'TLT', tier: 'macro', bucket: 'MACRO_TREASURY', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
+  // Bear-Regime 1x Inverse Index ETFs (share INVERSE_US_INDEX bucket; activated strictly in clean bear regime)
+  { symbol: 'SH', tier: 'inverse_1x', bucket: 'INVERSE_US_INDEX', driver: 'SPY', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  { symbol: 'PSQ', tier: 'inverse_1x', bucket: 'INVERSE_US_INDEX', driver: 'QQQ', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
 ];
 
-// Known integer-share instruments on predicted.gg (min_qty = "1")
-const INTEGER_QTY_SYMBOLS = new Set(['MSTU', 'SPYU']);
+export const DEFAULT_UNIVERSE = V3_UNIVERSE;
+
+const BY_SYMBOL = new Map(V3_UNIVERSE.map((u) => [u.symbol, u]));
 
 export function getInstrumentMeta(symbol) {
-  for (const pair of LEVERED_PAIRS) {
-    for (const leg of [pair.bull, pair.altBull, pair.bear, pair.altBear]) {
-      if (leg && leg.symbol === symbol) {
-        return {
-          symbol: leg.symbol,
-          pairId: pair.id,
-          driver: pair.driver,
-          leverage: leg.leverage,
-          tier: leg.leverage > 0 ? 'levered_bull' : 'levered_bear',
-          kind: leg.kind,
-          qtyDecimals: INTEGER_QTY_SYMBOLS.has(leg.symbol) ? 0 : leg.qtyDecimals,
-          minQty: INTEGER_QTY_SYMBOLS.has(leg.symbol) ? 1 : leg.minQty,
-          maxWeight: leg.maxWeight,
-        };
-      }
-    }
+  if (BY_SYMBOL.has(symbol)) {
+    return { ...BY_SYMBOL.get(symbol), role: 'tradeable' };
   }
-  const isStock = ['AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'META', 'MSTR', 'TSLA'].includes(symbol);
   return {
     symbol,
-    pairId: 'legacy',
-    driver: symbol,
-    leverage: 1,
     tier: 'legacy',
-    kind: isStock ? 'stocks' : 'etf',
-    qtyDecimals: INTEGER_QTY_SYMBOLS.has(symbol) ? 0 : 4,
-    minQty: INTEGER_QTY_SYMBOLS.has(symbol) ? 1 : 0.0001,
+    bucket: `LEGACY_${symbol}`,
+    kind: 'etf',
+    qtyDecimals: 4,
+    minQty: 0.0001,
     maxWeight: 0,
+    role: 'legacy_held',
   };
 }
 
 export function buildActiveUniverse(extraHeldSymbols = []) {
-  const map = new Map();
-  const add = (symbol, role, kind = 'etf', extra = {}) => {
-    if (!symbol || map.has(symbol)) return;
-    const base = getInstrumentMeta(symbol);
-    map.set(symbol, { ...base, role, kind: kind || base.kind, ...extra });
-  };
-
-  for (const pair of LEVERED_PAIRS) {
-    add(pair.driver, 'driver', pair.driverKind);
-    if (pair.leadSymbol) add(pair.leadSymbol, 'crypto_lead', 'crypto');
-    add(pair.bull.symbol, 'tradeable', pair.bull.kind);
-    if (pair.altBull) add(pair.altBull.symbol, 'tradeable', pair.altBull.kind);
-    add(pair.bear.symbol, 'tradeable', pair.bear.kind);
-    if (pair.altBear) add(pair.altBear.symbol, 'tradeable', pair.altBear.kind);
-  }
-  for (const held of extraHeldSymbols) {
-    if (held && held !== 'BTC-USD') {
-      add(held, 'legacy_held', getInstrumentMeta(held).kind);
+  const list = V3_UNIVERSE.map((u) => ({ ...u, role: 'tradeable' }));
+  const seen = new Set(list.map((u) => u.symbol));
+  for (const sym of extraHeldSymbols) {
+    if (sym && sym !== 'BTC-USD' && !seen.has(sym)) {
+      seen.add(sym);
+      list.push(getInstrumentMeta(sym));
     }
   }
-  return [...map.values()];
+  return list;
 }
 
-export const DEFAULT_UNIVERSE = buildActiveUniverse();
-
-// 15-minute in-memory cache for daily OHLCV bars so 20s intraday loops stay lightweight
 const DAILY_BAR_CACHE = new Map();
 const DAILY_CACHE_TTL_MS = 15 * 60 * 1000;
 
 function cleanNum(val) {
   if (typeof val === 'number') return Number.isFinite(val) ? val : null;
   if (typeof val === 'string') {
-    // Strip currency/commas/labels such as "$54.22 x 1200" -> take leading numeric token
     const match = val.replace(/[,$%\s+]/g, ' ').trim().match(/^-?[0-9]+(\.[0-9]+)?/);
     if (!match) return null;
     const n = Number(match[0]);
@@ -168,7 +108,6 @@ async function fetchJsonWithTimeout(url, timeoutMs = 7000, retries = 2) {
   throw lastErr;
 }
 
-/** Fetch Yahoo Finance v8 chart with automatic query1 -> query2 edge failover. */
 export async function fetchYahooChart(symbol, interval = '5m', range = '5d') {
   if (interval === '1d') {
     const cached = DAILY_BAR_CACHE.get(symbol);
@@ -215,7 +154,6 @@ export async function fetchYahooChart(symbol, interval = '5m', range = '5d') {
   throw lastErr ?? new Error(`Yahoo chart fetch failed for ${symbol}`);
 }
 
-/** Fetch real-time batch SIP quotes, halt flags, and ex-dividend flags from CNBC. */
 export async function fetchCnbcBatchQuotes(symbols) {
   const out = new Map();
   const equitySyms = symbols.filter((s) => s !== 'BTC-USD');
@@ -223,7 +161,7 @@ export async function fetchCnbcBatchQuotes(symbols) {
   const joined = equitySyms.map((s) => encodeURIComponent(s)).join('|');
   const url =
     `https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol` +
-    `?symbols=${joined}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json&events=1`;
+    `?symbols=${joined}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=0&output=json&events=1`;
   const payload = await fetchJsonWithTimeout(url, 7000);
   const items = payload?.FormattedQuoteResult?.FormattedQuote ?? [];
   const list = Array.isArray(items) ? items : [items];
@@ -247,9 +185,7 @@ export async function fetchCnbcBatchQuotes(symbols) {
   return out;
 }
 
-/** Fetch single-symbol official real-time quote + live NBBO bid/ask spread from Nasdaq API. */
 export async function fetchNasdaqQuote(symbol, kind = 'etf') {
-  if (kind === 'crypto' || symbol === 'BTC-USD') return null;
   const classes = kind === 'stocks' ? ['stocks', 'etf'] : ['etf', 'stocks'];
   for (const assetclass of classes) {
     try {
@@ -274,8 +210,7 @@ export async function fetchNasdaqQuote(symbol, kind = 'etf') {
   return null;
 }
 
-/** Fetch full multi-source market snapshot (1m + 5m + 1d OHLCV, consensus price, and NBBO spread). */
-export async function fetchUniverseSnapshot(universe = DEFAULT_UNIVERSE) {
+export async function fetchUniverseSnapshot(universe = V3_UNIVERSE) {
   const symbols = universe.map((u) => u.symbol);
   const cnbcMap = await fetchCnbcBatchQuotes(symbols).catch(() => new Map());
 
@@ -288,12 +223,8 @@ export async function fetchUniverseSnapshot(universe = DEFAULT_UNIVERSE) {
       const [dailyRes, intra5mRes, intra1mRes, nasdaq] = await Promise.all([
         isLegacyOnly ? Promise.resolve(null) : fetchYahooChart(symbol, '1d', '2mo').catch(() => null),
         isLegacyOnly ? Promise.resolve(null) : fetchYahooChart(symbol, '5m', '5d').catch(() => null),
-        role === 'driver' || role === 'tradeable'
-          ? fetchYahooChart(symbol, '1m', '1d').catch(() => null)
-          : Promise.resolve(null),
-        role === 'tradeable' || isLegacyOnly
-          ? fetchNasdaqQuote(symbol, kind).catch(() => null)
-          : Promise.resolve(null),
+        !isLegacyOnly ? fetchYahooChart(symbol, '1m', '1d').catch(() => null) : Promise.resolve(null),
+        fetchNasdaqQuote(symbol, kind).catch(() => null),
       ]);
 
       const cnbc = cnbcMap.get(symbol) ?? null;
@@ -311,8 +242,6 @@ export async function fetchUniverseSnapshot(universe = DEFAULT_UNIVERSE) {
       const consensusPrice = median(candidates);
       if (consensusPrice === null) return;
 
-      // 2-of-3 Byzantine agreement metric: distance between the two closest agreeing feeds
-      // so one stale CDN edge cannot disqualify a real-time breakout confirmed by the other two feeds.
       let consensusDiscrepancy = 0;
       if (candidates.length >= 2) {
         const sorted = [...candidates].sort((a, b) => a - b);
@@ -324,7 +253,6 @@ export async function fetchUniverseSnapshot(universe = DEFAULT_UNIVERSE) {
         consensusDiscrepancy = Number.isFinite(minGap) ? minGap : 0;
       }
 
-      // Estimate NBBO spread in bps (from Nasdaq live bid/ask when available, else conservative 1-cent tick floor)
       const fallbackTickSpreadBps = (0.01 / consensusPrice) * 10000;
       const spreadBps =
         nasdaq?.spreadBps !== null && nasdaq?.spreadBps !== undefined

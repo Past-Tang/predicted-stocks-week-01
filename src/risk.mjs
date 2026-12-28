@@ -1,38 +1,43 @@
-// Intraday Levered Bracket Ratchet, Stop-Loss & MPPM(gamma=10) Sizer (Node 22+, stdlib only).
-// Exploits daily-close-split MPPM(gamma=10) convexity via:
-//   1. Hard -0.95% daily equity stop-loss (truncates left-tail (1+r_t)^-9 blowups)
-//   2. 4-tier monotonic intraday profit-lock ratchet (+1.30% / +2.40% / +3.60% / +5.20% target lock)
-//   3. Per-position -1.80% entry stop & trailing peak giveback guard with max 2 re-entries/day
-//   4. Live NBBO spread filter (<= 35 bps) & diversified 2–3 leader allocation (up to 125% gross)
+// Meridian VWAP Alpha v3 — MPPM(gamma=10) Low-Variance 1x Risk & Intraday Ratchet Controller (Node 22+).
+// Enforces:
+//   - >= 75.0% USD cash reserve (<= 25.0% = $25,000 max total gross stock exposure)
+//   - <= 7.5% ($7,500) max per symbol across at most 4 uncorrelated sector/asset buckets
+//   - Tight -0.22% daily split hard stop from dayOpenEquity (flattens 100% to cash for session)
+//   - Early 4-tier daily profit-lock ratchet:
+//       +0.12% -> lock +0.05% | +0.25% -> lock +0.15% | +0.48% -> lock +0.33% | +0.85% -> lock +0.62%
+//   - Skip chaotic opening 15m (09:30–09:45 NY) & mandatory 100% cash flatten at 15:50 NY (0 overnight risk)
 
 export const DEFAULT_RISK_CONFIG = {
   gamma: 10,
-  // Daily portfolio bracket thresholds (measured vs dayOpenEquity)
-  hardDailyStopFrac: -0.0095,
-  tier1ArmFrac: 0.0130,
-  tier1LockFrac: 0.0075,
-  tier2ArmFrac: 0.0240,
-  tier2TrailGap: 0.0055,
-  tier3ArmFrac: 0.0360,
-  tier3TrailGap: 0.0045,
-  dailyTargetCapFrac: 0.0520,
-  // Per-position stop, trailing giveback & daily churn controls
-  positionHardStopFrac: -0.0180,
-  positionTrailArmFrac: 0.0320,
-  positionTrailGapFrac: 0.0140,
-  maxReentriesPerDay: 2,
-  // Entry quality, microstructure & sizing bounds
-  openingRangeMinutes: 12,
-  minEntryConviction: 0.62,
-  maxEntrySpreadBps: 35,
-  maxConcurrentPositions: 3,
-  maxGrossExposure: 1.25,
-  maxSinglePositionWeight: 0.50,
-  rebalanceWeightBand: 0.06,
-  // Mandatory end-of-day flatten lead times (minutes before clock.next_close)
+  // Strict MPPM(gamma=10) capital & concentration caps
+  minCashReserveWeight: 0.75,
+  maxGrossExposure: 0.25,
+  maxSinglePositionWeight: 0.075,
+  maxConcurrentPositions: 4,
+  // Signal & microstructure entry gates
+  minKaufmanEr: 0.28,
+  minSignalScore: 0.48,
+  maxEntrySpreadBps: 6.0,
+  rebalanceWeightBand: 0.015,
+  // Tight daily split stop & 4-tier profit-lock ratchet (vs dayOpenEquity)
+  hardDailyStopFrac: -0.0022,
+  ratchetTiers: [
+    { arm: 0.0012, lock: 0.0005 },
+    { arm: 0.0025, lock: 0.0015 },
+    { arm: 0.0048, lock: 0.0033 },
+    { arm: 0.0085, lock: 0.0062 },
+  ],
+  highProfitTrailArmFrac: 0.0110,
+  highProfitTrailGapFrac: 0.0022,
+  // Per-position 1x risk guard
+  positionHardStopFrac: -0.0075,
+  minHoldMinutesForSoftExit: 8,
+  maxReentriesPerDay: 3,
+  // Session window gates (America/New_York)
+  openingSkipMinutes: 15,
   eodFlattenMinutesNormal: 10,
   eodFlattenMinutesFinalDay: 15,
-  noNewEntriesMinutesBeforeClose: 30,
+  noNewEntriesMinutesBeforeClose: 25,
 };
 
 function clamp(v, lo, hi) {
@@ -63,13 +68,11 @@ export function createFreshDayBracket(todayKey, equity) {
     reentriesToday: 0,
     stoppedSymbols: {},
     positionEntries: {},
-    openingRanges: {},
   };
 }
 
 /**
- * Update monotonic intraday profit-lock ratchet & hard daily stop-loss state.
- * Pure deterministic update over `dayState` and live `equity`.
+ * Update monotonic 4-tier intraday profit-lock ratchet & -0.22% hard daily stop-loss state.
  */
 export function updateIntradayBracketState(dayState, equity, config = DEFAULT_RISK_CONFIG) {
   const openEq = dayState.dayOpenEquity > 0 ? dayState.dayOpenEquity : equity;
@@ -77,14 +80,16 @@ export function updateIntradayBracketState(dayState, equity, config = DEFAULT_RI
   const peakDayPnl = Math.max(dayState.peakDayPnl ?? 0, dayPnlFrac);
 
   let lockedFloorPnl = dayState.lockedFloorPnl ?? null;
-  if (peakDayPnl >= config.tier1ArmFrac) {
-    lockedFloorPnl = Math.max(lockedFloorPnl ?? -Infinity, config.tier1LockFrac);
+  for (const tier of config.ratchetTiers) {
+    if (peakDayPnl >= tier.arm) {
+      lockedFloorPnl = Math.max(lockedFloorPnl ?? -Infinity, tier.lock);
+    }
   }
-  if (peakDayPnl >= config.tier2ArmFrac) {
-    lockedFloorPnl = Math.max(lockedFloorPnl ?? -Infinity, peakDayPnl - config.tier2TrailGap);
-  }
-  if (peakDayPnl >= config.tier3ArmFrac) {
-    lockedFloorPnl = Math.max(lockedFloorPnl ?? -Infinity, peakDayPnl - config.tier3TrailGap);
+  if (peakDayPnl >= config.highProfitTrailArmFrac) {
+    lockedFloorPnl = Math.max(
+      lockedFloorPnl ?? -Infinity,
+      peakDayPnl - config.highProfitTrailGapFrac,
+    );
   }
 
   let dailyHalted = Boolean(dayState.dailyHalted);
@@ -93,13 +98,10 @@ export function updateIntradayBracketState(dayState, equity, config = DEFAULT_RI
   if (!dailyHalted) {
     if (dayPnlFrac <= config.hardDailyStopFrac) {
       dailyHalted = true;
-      haltReason = `hard_daily_stop (${(dayPnlFrac * 100).toFixed(2)}% <= ${(config.hardDailyStopFrac * 100).toFixed(2)}%)`;
-    } else if (dayPnlFrac >= config.dailyTargetCapFrac) {
-      dailyHalted = true;
-      haltReason = `daily_target_locked (+${(dayPnlFrac * 100).toFixed(2)}% >= +${(config.dailyTargetCapFrac * 100).toFixed(2)}%)`;
+      haltReason = `hard_daily_stop (${(dayPnlFrac * 100).toFixed(3)}% <= ${(config.hardDailyStopFrac * 100).toFixed(2)}%)`;
     } else if (lockedFloorPnl !== null && dayPnlFrac <= lockedFloorPnl) {
       dailyHalted = true;
-      haltReason = `profit_lock_ratchet (+${(dayPnlFrac * 100).toFixed(2)}% <= floor +${(lockedFloorPnl * 100).toFixed(2)}%, peak +${(peakDayPnl * 100).toFixed(2)}%)`;
+      haltReason = `profit_lock_ratchet (+${(dayPnlFrac * 100).toFixed(3)}% <= floor +${(lockedFloorPnl * 100).toFixed(2)}%, peak +${(peakDayPnl * 100).toFixed(2)}%)`;
     }
   }
 
@@ -114,12 +116,12 @@ export function updateIntradayBracketState(dayState, equity, config = DEFAULT_RI
 }
 
 /**
- * Evaluate per-position hard stop (-1.80%), trailing gain giveback, and VWAP breakdown on open positions.
+ * Evaluate per-position -0.75% hard stop and Session VWAP breakdown on open 1x positions.
  */
 export function evaluateOpenPositionStops({
   positions,
   snapshots,
-  pairSignals,
+  signals,
   dayState,
   config = DEFAULT_RISK_CONFIG,
 }) {
@@ -128,10 +130,7 @@ export function evaluateOpenPositionStops({
   let reentriesToday = dayState.reentriesToday ?? 0;
   const triggeredExits = new Set();
 
-  const sigBySymbol = new Map();
-  for (const ps of pairSignals) {
-    if (ps.chosenSymbol) sigBySymbol.set(ps.chosenSymbol, ps);
-  }
+  const sigBySymbol = new Map(signals.map((s) => [s.symbol, s]));
 
   for (const [symbol, pos] of positions.entries()) {
     if (!(pos.qty > 0)) continue;
@@ -141,31 +140,30 @@ export function evaluateOpenPositionStops({
     const livePrice = snap.price;
     const entryBase = pos.avgCost > 0 ? pos.avgCost : nextEntries[symbol]?.entryPrice ?? livePrice;
     const prevPeak = nextEntries[symbol]?.peakPrice ?? Math.max(entryBase, livePrice);
+    const openedAtMs = nextEntries[symbol]?.openedAtMs ?? Date.now();
     const peakPrice = Math.max(prevPeak, livePrice);
-    nextEntries[symbol] = { entryPrice: entryBase, peakPrice };
+    nextEntries[symbol] = { entryPrice: entryBase, peakPrice, openedAtMs };
 
     const gainFromEntry = entryBase > 0 ? (livePrice - entryBase) / entryBase : 0;
-    const peakGain = entryBase > 0 ? (peakPrice - entryBase) / entryBase : 0;
-    const drawdownFromPeak = peakPrice > 0 ? (livePrice - peakPrice) / peakPrice : 0;
+    const heldMinutes = (Date.now() - openedAtMs) / 60000;
     const sig = sigBySymbol.get(symbol);
 
     const hitHardStop = gainFromEntry <= config.positionHardStopFrac;
-    const hitPosTrail =
-      peakGain >= config.positionTrailArmFrac && drawdownFromPeak <= -config.positionTrailGapFrac;
-    const hitVwapReversal = sig ? sig.tradeVwapZ <= -0.55 : false;
+    const minSoftHold = config.minHoldMinutesForSoftExit ?? 8;
+    const hitVwapBreak =
+      heldMinutes >= minSoftHold && sig ? sig.vwapZ <= -0.25 && !sig.bullAligned : false;
 
-    if (hitHardStop || hitPosTrail || hitVwapReversal) {
+    if (hitHardStop || hitVwapBreak) {
       triggeredExits.add(symbol);
       nextStopped[symbol] = {
         atPrice: livePrice,
-        reason: hitHardStop ? 'pos_hard_stop' : hitPosTrail ? 'pos_trail_lock' : 'vwap_reversal',
+        reason: hitHardStop ? 'pos_hard_stop' : 'vwap_trend_break',
         ts: Date.now(),
       };
       reentriesToday += 1;
     }
   }
 
-  // Clean up entry tracking for positions no longer held
   for (const sym of Object.keys(nextEntries)) {
     if (!positions.has(sym) || !(positions.get(sym).qty > 0)) {
       delete nextEntries[sym];
@@ -184,54 +182,77 @@ export function evaluateOpenPositionStops({
 }
 
 /**
- * Determine whether the session is inside the mandatory end-of-day flatten-to-cash window.
+ * Mandatory 15:50 America/New_York auto-flatten (10m before regular 16:00 close; 15m on final day 2026-12-30).
  */
-export function shouldFlattenForClose({ todayKey, minutesToClose, config = DEFAULT_RISK_CONFIG }) {
+export function shouldFlattenForClose({
+  todayKey,
+  minutesToClose,
+  nyMinutesOfDay = null,
+  config = DEFAULT_RISK_CONFIG,
+}) {
   const threshold =
     todayKey === '2026-12-30'
       ? config.eodFlattenMinutesFinalDay
       : config.eodFlattenMinutesNormal;
-  return Number.isFinite(minutesToClose) && minutesToClose <= threshold;
+  if (Number.isFinite(minutesToClose) && minutesToClose <= threshold) {
+    return true;
+  }
+  // Explicit 15:50 America/New_York wall-clock backstop (15:45 on final day 2026-12-30)
+  const nyCutoff = todayKey === '2026-12-30' ? 15 * 60 + 45 : 15 * 60 + 50;
+  if (Number.isFinite(nyMinutesOfDay) && nyMinutesOfDay >= nyCutoff) {
+    return true;
+  }
+  return false;
 }
 
 /**
- * Build optimal intraday leveraged ETF target weights subject to bracket state, spread guard,
- * Opening-Range readiness, and time-of-day windows.
+ * Construct low-variance MPPM(gamma=10) 1x portfolio weights:
+ *   - >= 75% USD cash reserve (<= 25% gross stock exposure)
+ *   - <= 7.5% per symbol, max 4 uncorrelated buckets
+ *   - ER >= 0.28, spread <= 6 bps, VWAP + 5m/15m EMA aligned
  */
-export function buildLeveredBracketPortfolio({
-  pairSignals,
+export function buildV3Portfolio({
+  signals,
   snapshots,
   positions,
   dayState,
   todayKey,
   minutesSinceOpen,
   minutesToClose,
+  nyMinutesOfDay = null,
   config = DEFAULT_RISK_CONFIG,
 }) {
   const targetWeights = new Map();
-  const eodFlatten = shouldFlattenForClose({ todayKey, minutesToClose, config });
+  const maxGrossAllowed = Math.min(config.maxGrossExposure, 1 - config.minCashReserveWeight);
+  const eodFlatten = shouldFlattenForClose({
+    todayKey,
+    minutesToClose,
+    nyMinutesOfDay,
+    config,
+  });
 
-  // 1. Mandatory 100% cash flatten when daily stop/target/ratchet fired or inside EOD close window
   if (dayState.dailyHalted || eodFlatten) {
     return {
       mode: eodFlatten ? 'eod_flatten_to_cash' : 'bracket_halted_flat',
       reason: eodFlatten
-        ? `eod_flatten (${minutesToClose.toFixed(1)}m to close)`
+        ? `eod_1550_flatten (${minutesToClose.toFixed(1)}m to close)`
         : dayState.haltReason,
       targetWeights,
       grossWeight: 0,
-      selectedPairs: [],
+      cashReserveWeight: 1.0,
+      selected: [],
     };
   }
 
-  // 2. Opening-range observation window (first 12m of regular session: unwind legacy v1 only, no new levered entries)
-  if (minutesSinceOpen < config.openingRangeMinutes) {
+  // Skip chaotic first 15 minutes (09:30–09:45 America/New_York)
+  if (minutesSinceOpen < config.openingSkipMinutes) {
     return {
-      mode: 'opening_range_observation',
-      reason: `building_opening_range (${minutesSinceOpen.toFixed(1)}m / ${config.openingRangeMinutes}m)`,
+      mode: 'opening_15m_skip',
+      reason: `skipping_opening_noise (${minutesSinceOpen.toFixed(1)}m / ${config.openingSkipMinutes}m)`,
       targetWeights,
       grossWeight: 0,
-      selectedPairs: [],
+      cashReserveWeight: 1.0,
+      selected: [],
     };
   }
 
@@ -239,89 +260,78 @@ export function buildLeveredBracketPortfolio({
     minutesToClose > config.noNewEntriesMinutesBeforeClose &&
     (dayState.reentriesToday ?? 0) <= config.maxReentriesPerDay;
 
-  // 3. Filter qualified high-conviction directional pair leaders
-  const qualified = [];
-  let bullWeightVote = 0;
-  let bearWeightVote = 0;
+  // Select up to 4 uncorrelated bucket leaders
+  const selected = [];
+  const usedBuckets = new Set();
 
-  for (const ps of pairSignals) {
-    if (!ps.eligible || !ps.chosenSymbol) continue;
-    const sym = ps.chosenSymbol;
-    const currentlyHeld = (positions.get(sym)?.qty ?? 0) > 0;
+  for (const sig of signals) {
+    if (selected.length >= config.maxConcurrentPositions) break;
+    if (!sig.eligible || usedBuckets.has(sig.bucket)) continue;
 
-    // Cooldown symbols stopped out within the last 30 minutes
-    const stopRec = dayState.stoppedSymbols?.[sym];
+    const currentlyHeld = (positions.get(sig.symbol)?.qty ?? 0) > 0;
+    const stopRec = dayState.stoppedSymbols?.[sig.symbol];
     if (stopRec && Date.now() - stopRec.ts < 30 * 60 * 1000) continue;
 
-    // Enforce live bid-ask spread guard on fresh entries (<= 35 bps)
+    // Enforce tight <= 6.0 bps spread filter on fresh entries
     const spreadOk =
       currentlyHeld ||
-      (ps.tradeSpreadBps !== null && ps.tradeSpreadBps <= config.maxEntrySpreadBps);
+      (sig.spreadBps !== null && sig.spreadBps <= config.maxEntrySpreadBps);
     if (!spreadOk) continue;
 
-    // Require Opening-Range readiness and conviction >= minEntryConviction for fresh entries;
-    // use a lower hold hysteresis (0.42) for already-open winning positions to prevent churn.
-    const minConv = currentlyHeld ? config.minEntryConviction * 0.68 : config.minEntryConviction;
-    if (!currentlyHeld && (!allowFreshEntries || !ps.orReady)) continue;
-    if (ps.conviction < minConv) continue;
+    if (currentlyHeld) {
+      // Hold open winner while still above VWAP or positive EMA structure (hysteresis prevents churn)
+      if (sig.vwapZ < -0.10 || !sig.regimePermitted) continue;
+    } else {
+      if (!allowFreshEntries) continue;
+      if (sig.kaufmanEr < config.minKaufmanEr || sig.score < config.minSignalScore) continue;
+    }
 
-    qualified.push({ ...ps, currentlyHeld });
-    if (ps.direction === 'bull') bullWeightVote += ps.conviction;
-    if (ps.direction === 'bear') bearWeightVote += ps.conviction;
+    usedBuckets.add(sig.bucket);
+    selected.push({ ...sig, currentlyHeld });
   }
 
-  // Avoid contradictory macro index bets (don't hold TQQQ alongside SPXS simultaneously);
-  // BTC proxy (BITX/MSTU/MSTZ) is orthogonal and exempt from equity-index sign alignment.
-  const dominantEquityDir = bullWeightVote >= bearWeightVote ? 'bull' : 'bear';
-  const coherent = qualified.filter(
-    (q) => q.pairId === 'btc_proxy' || q.direction === dominantEquityDir,
-  );
-
-  const selected = coherent.slice(0, config.maxConcurrentPositions);
   if (!selected.length) {
     return {
       mode: 'standby_cash',
-      reason: 'no_high_conviction_breakout',
+      reason: 'awaiting_vwap_er_alignment',
       targetWeights,
       grossWeight: 0,
-      selectedPairs: [],
+      cashReserveWeight: 1.0,
+      selected: [],
     };
   }
 
-  // Conviction-weighted allocation scaled by inverse realized driver volatility
-  const scores = selected.map((s) => {
-    const volPenalty = clamp(0.018 / Math.max(0.009, s.driverDailyVol * Math.abs(s.chosenLeverage) / 2.5), 0.60, 1.25);
-    return s.conviction * volPenalty;
+  // Inverse-volatility & score-weighted sizing inside the strict <= 25% gross & <= 7.5% single-symbol budget
+  const rawScores = selected.map((s) => {
+    const invVol = clamp(0.16 / Math.max(0.09, s.annVol), 0.65, 1.35);
+    return Math.max(0.35, s.score) * invVol;
   });
-  const scoreSum = scores.reduce((a, b) => a + b, 0);
-
-  // Target gross exposure scales smoothly with average conviction from 0.85x up to config.maxGrossExposure (1.25x)
-  const avgConv = meanConv(selected);
-  const desiredGross = clamp(0.75 + 0.42 * avgConv, 0.80, config.maxGrossExposure);
+  const scoreSum = rawScores.reduce((a, b) => a + b, 0);
+  // Scale gross budget by number of diversified buckets found (1 bucket -> <=7.5%, 2 -> <=15%, 3 -> <=21%, 4 -> <=25%)
+  const bucketGrossCap = Math.min(maxGrossAllowed, selected.length * config.maxSinglePositionWeight);
 
   let grossWeight = 0;
   for (let i = 0; i < selected.length; i++) {
     const item = selected[i];
-    const snap = snapshots.get(item.chosenSymbol);
-    const cap = Math.min(config.maxSinglePositionWeight, item.chosenMaxWeight || 0.48, snap?.maxWeight || 0.48);
-    const rawW = scoreSum > 0 ? (desiredGross * scores[i]) / scoreSum : 0;
-    const w = Math.round(Math.min(cap, rawW) * 10000) / 10000;
-    if (w >= 0.08) {
-      targetWeights.set(item.chosenSymbol, w);
+    const snap = snapshots.get(item.symbol);
+    const symCap = Math.min(config.maxSinglePositionWeight, snap?.maxWeight ?? config.maxSinglePositionWeight);
+    const rawW = scoreSum > 0 ? (bucketGrossCap * rawScores[i]) / scoreSum : 0;
+    const capped = Math.min(symCap, rawW, Math.max(0, maxGrossAllowed - grossWeight));
+    const w = Math.floor(Math.max(0, capped) * 10000 + 1e-9) / 10000;
+    if (w >= 0.02) {
+      targetWeights.set(item.symbol, w);
       grossWeight += w;
     }
   }
 
+  // Hard invariant enforcement: >= 75.00% cash reserve, <= 25.00% gross, <= 7.50% per symbol, <= 4 positions
+  const roundedGross = Math.min(0.25, Math.round(grossWeight * 10000) / 10000);
   return {
-    mode: 'active_bracket',
-    reason: `${dominantEquityDir}_breakout (${selected.map((s) => s.chosenSymbol).join(',')})`,
+    mode: 'active_vwap_1x',
+    reason: `aligned_1x (${selected.map((s) => s.symbol).join(',')})`,
     targetWeights,
-    grossWeight,
-    selectedPairs: selected,
+    grossWeight: roundedGross,
+    cashReserveWeight: Math.round(Math.max(0.75, 1 - roundedGross) * 10000) / 10000,
+    selected,
   };
-}
-
-function meanConv(items) {
-  if (!items.length) return 0;
-  return items.reduce((acc, x) => acc + x.conviction, 0) / items.length;
 }
