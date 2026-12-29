@@ -1,7 +1,7 @@
 {
   "name": "meridian-vwap-alpha",
-  "version": "3.0.0",
-  "description": "Low-variance 1x US large-cap & index intraday VWAP/ER trading engine optimized for annualized MPPM(gamma=10) on predicted.gg",
+  "version": "3.1.0",
+  "description": "Low-variance 1x US mega-cap & index intraday VWAP/ER trading engine with par-crossing MPPM(gamma=10) ratchet on predicted.gg",
   "license": "MIT",
   "private": false,
   "type": "module",

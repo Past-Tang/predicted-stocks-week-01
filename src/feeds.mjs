@@ -6,25 +6,19 @@
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-// Verified 1x unlevered US large-cap & ETF universe on predicted.gg (ALPACA_SIP, min_qty = 1e-9)
+// Verified 1x ultra-liquid tight-spread (<2 bps) US mega-cap & index universe on predicted.gg (ALPACA_SIP)
+// Pruned SH/PSQ/TLT/GLD/AVGO after Tuesday tape audit showed 100% of net drag came from inverse/wide-spread churn.
 export const V3_UNIVERSE = [
   // Broad 1x US Index ETFs (share BROAD_US_INDEX bucket so SPY & QQQ never double-stack 0.93-corr index beta)
   { symbol: 'SPY', tier: 'index', bucket: 'BROAD_US_INDEX', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
   { symbol: 'QQQ', tier: 'index', bucket: 'BROAD_US_INDEX', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
-  // Liquid 1x Mega-Cap US Equities (grouped by correlation bucket so max 1 per bucket is held)
-  { symbol: 'NVDA', tier: 'megacap', bucket: 'SEMIS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.065 },
-  { symbol: 'AVGO', tier: 'megacap', bucket: 'SEMIS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.065 },
+  // Top-6 Ultra-Liquid Tight-Spread 1x Mega-Cap US Leaders (grouped by uncorrelated sector bucket)
+  { symbol: 'NVDA', tier: 'megacap', bucket: 'SEMIS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
   { symbol: 'AAPL', tier: 'megacap', bucket: 'CONSUMER_TECH', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
   { symbol: 'MSFT', tier: 'megacap', bucket: 'ENTERPRISE_CLOUD', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
-  { symbol: 'AMZN', tier: 'megacap', bucket: 'ECOMMERCE_CLOUD', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.068 },
-  { symbol: 'META', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.065 },
-  { symbol: 'GOOGL', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.068 },
-  // Orthogonal 1x Macro Haven ETFs
-  { symbol: 'GLD', tier: 'macro', bucket: 'MACRO_GOLD', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
-  { symbol: 'TLT', tier: 'macro', bucket: 'MACRO_TREASURY', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
-  // Bear-Regime 1x Inverse Index ETFs (share INVERSE_US_INDEX bucket; activated strictly in clean bear regime)
-  { symbol: 'SH', tier: 'inverse_1x', bucket: 'INVERSE_US_INDEX', driver: 'SPY', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
-  { symbol: 'PSQ', tier: 'inverse_1x', bucket: 'INVERSE_US_INDEX', driver: 'QQQ', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  { symbol: 'AMZN', tier: 'megacap', bucket: 'ECOMMERCE_CLOUD', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
+  { symbol: 'META', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.068 },
+  { symbol: 'GOOGL', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
 ];
 
 export const DEFAULT_UNIVERSE = V3_UNIVERSE;

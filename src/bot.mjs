@@ -233,7 +233,7 @@ export function buildOrderSlices({
   windowFills = 0,
   urgentMarket = false,
   takesMarketOrders = true,
-  collarBps = 15,
+  collarBps = 8,
 }) {
   const meta = getInstrumentMeta(symbol);
   const absNotional = Math.abs(totalDeltaNotional);
@@ -337,7 +337,7 @@ export function buildOrderSlices({
 export async function runCycle(ctx) {
   const { baseUrl, apiKey, bindMeta, commit8, dryRun, statePath, persisted, riskConfig } = ctx;
 
-  let equity = Number(process.env.DRY_RUN_EQUITY ?? '100000');
+  let equity = Number(process.env.DRY_RUN_EQUITY ?? '99858.27');
   let clockIso = process.env.DRY_RUN_TIME?.trim() || new Date().toISOString();
   let nyseRegularOpen = dryRun;
   let takesMarketOrders = true;
@@ -393,6 +393,10 @@ export async function runCycle(ctx) {
   }
 
   const { nyDay, nyMinutesOfDay, minutesSinceRegularOpen } = getNewYorkSessionClock(clockIso);
+  // Extract strictly completed prior splits (< nyDay) & live daily rf for exact 5-split MPPM(10) > 0 par hurdle
+  const rawSplits = Array.isArray(winSnap?.splits) ? winSnap.splits : [];
+  const priorSplits = rawSplits.filter((s) => String(s.day ?? '') < nyDay);
+  const todayRf = Number(rawSplits.at(-1)?.rf ?? 0.00016984127);
   const minutesSinceOpen =
     dryRun && process.env.DRY_RUN_MIN_SINCE_OPEN
       ? Number(process.env.DRY_RUN_MIN_SINCE_OPEN)
@@ -434,7 +438,13 @@ export async function runCycle(ctx) {
     persisted.dayBracket = createFreshDayBracket(nyDay, equity);
   }
 
-  persisted.dayBracket = updateIntradayBracketState(persisted.dayBracket, equity, riskConfig);
+  persisted.dayBracket = updateIntradayBracketState(
+    persisted.dayBracket,
+    equity,
+    riskConfig,
+    priorSplits,
+    todayRf,
+  );
 
   const universe = buildActiveUniverse([...positions.keys()]);
   const snapshots = await fetchUniverseSnapshot(universe);
@@ -497,8 +507,11 @@ export async function runCycle(ctx) {
   const rawActions = [];
   const nowMs = Date.now();
   const rejectBackoff = persisted.rejectBackoff ?? {};
+  const lastTradeAt = persisted.lastTradeAt ?? {};
+  const minRebalanceIntervalMs = riskConfig.minRebalanceIntervalMs ?? 15 * 60 * 1000;
+  const noBuysWindow = minutesToClose <= (riskConfig.noNewEntriesMinutesBeforeClose ?? 30);
 
-  // 1. Sells first (exits, stops, EOD flatten, or trims)
+  // 1. Sells first (exits, stops, EOD flatten, or wide-band trims)
   for (const [symbol, pos] of positions.entries()) {
     const targetWeight = posStopEval.triggeredExits.has(symbol)
       ? 0
@@ -522,12 +535,14 @@ export async function runCycle(ctx) {
         heldQty: pos.qty,
         heldQtyRaw: pos.rawQty,
         price,
+        isFullExit: true,
         urgent: urgentFlatten || posStopEval.triggeredExits.has(symbol),
       });
     } else if (
       targetWeight > 0 &&
       weightDiff < -riskConfig.rebalanceWeightBand &&
-      Math.abs(weightDiff * equity) >= 1_000
+      Math.abs(weightDiff * equity) >= 2_500 &&
+      nowMs - (lastTradeAt[symbol] ?? 0) >= minRebalanceIntervalMs
     ) {
       rawActions.push({
         symbol,
@@ -539,24 +554,29 @@ export async function runCycle(ctx) {
         heldQty: pos.qty,
         heldQtyRaw: pos.rawQty,
         price,
+        isFullExit: false,
         urgent: false,
       });
     }
   }
 
-  // 2. Buys up to strict <= 25.0% gross exposure cap (>= 75.0% USD cash reserve)
-  if (!urgentFlatten) {
+  // 2. Buys up to strict <= 25.0% gross exposure cap (>= 75.0% USD cash reserve); zero buys in final 30m!
+  if (!urgentFlatten && !noBuysWindow) {
     for (const [symbol, targetWeight] of plan.targetWeights.entries()) {
       if (!(targetWeight > 0) || posStopEval.triggeredExits.has(symbol)) continue;
+      if (rejectBackoff[symbol] && nowMs - rejectBackoff[symbol] < REJECT_BACKOFF_MS) continue;
       const snap = snapshots.get(symbol);
       if (!snap || !(snap.price > 0)) continue;
       const held = positions.get(symbol)?.qty ?? 0;
+      // Anti-churn rule: once a position is already open, hold it without micro-topping-up unless cooldown passed & large gap
+      if (held > 0 && nowMs - (lastTradeAt[symbol] ?? 0) < minRebalanceIntervalMs) continue;
+
       const currentVal = held * snap.price;
       const currentWeight = equity > 0 ? currentVal / equity : 0;
       const weightDiff = targetWeight - currentWeight;
+      const minBuyBand = held > 0 ? riskConfig.rebalanceWeightBand : 0.02;
 
-      if (rejectBackoff[symbol] && nowMs - rejectBackoff[symbol] < REJECT_BACKOFF_MS) continue;
-      if (weightDiff >= riskConfig.rebalanceWeightBand && weightDiff * equity >= 1_000) {
+      if (weightDiff >= minBuyBand && weightDiff * equity >= 1_500) {
         rawActions.push({
           symbol,
           tier: snap.tier,
@@ -567,6 +587,7 @@ export async function runCycle(ctx) {
           heldQty: held,
           heldQtyRaw: null,
           price: snap.price,
+          isFullExit: false,
           urgent: false,
         });
       }
@@ -605,12 +626,13 @@ export async function runCycle(ctx) {
   }
 
   const bState = persisted.dayBracket;
-  const floorStr =
-    bState.lockedFloorPnl !== null ? `+${(bState.lockedFloorPnl * 100).toFixed(2)}%` : 'none';
+  const floorEqStr =
+    bState.lockedFloorEquity !== null ? `$${bState.lockedFloorEquity.toFixed(2)}` : 'unarmed(<$100055)';
   console.log(
     `[${clockIso}] regime=${sigEval.regime.regime} mode=${plan.mode} (${plan.reason}) ` +
-      `dayPnl=${(bState.dayPnlFrac * 100).toFixed(3)}% peak=${(bState.peakDayPnl * 100).toFixed(3)}% ` +
-      `floor=${floorStr} halted=${bState.dailyHalted} equity=$${equity.toFixed(2)} ` +
+      `equity=$${equity.toFixed(2)} dayPnl=${(bState.dayPnlFrac * 100).toFixed(3)}% ` +
+      `racePeak=$${(bState.racePeakEquity ?? equity).toFixed(2)} lockFloor=${floorEqStr} ` +
+      `mppmPar=$${(bState.mppmParEquity ?? 100000).toFixed(2)} halted=${bState.dailyHalted} ` +
       `grossTgt=${(plan.grossWeight * 100).toFixed(2)}% cashRes=${(plan.cashReserveWeight * 100).toFixed(2)}% ` +
       `minOpen=${minutesSinceOpen.toFixed(1)}m minClose=${minutesToClose.toFixed(1)}m ` +
       `fills=${windowFills} tag=${(taggedShare * 100).toFixed(0)}% orders=${plannedOrders.length} dryRun=${dryRun}`,
@@ -671,12 +693,22 @@ export async function runCycle(ctx) {
       continue;
     }
     persisted.ordersPlaced += 1;
+    persisted.lastTradeAt = persisted.lastTradeAt ?? {};
+    persisted.lastTradeAt[req.symbol] = Date.now();
 
     if (req.side === 'buy') {
       persisted.dayBracket.positionEntries[req.symbol] = persisted.dayBracket.positionEntries[req.symbol] ?? {
         entryPrice: item.price,
         peakPrice: item.price,
         openedAtMs: Date.now(),
+      };
+    } else if (item.isFullExit) {
+      // Stamp 45-minute re-entry cooldown on ANY full exit so chop cannot re-buy 40s later!
+      persisted.dayBracket.stoppedSymbols = persisted.dayBracket.stoppedSymbols ?? {};
+      persisted.dayBracket.stoppedSymbols[req.symbol] = {
+        atPrice: item.price,
+        reason: 'full_exit_cooldown',
+        ts: Date.now(),
       };
     }
     savePersistedState(statePath, persisted);
@@ -738,7 +770,7 @@ async function main() {
   };
 
   console.log(
-    `Meridian VWAP Alpha v3 started (handle=@${bindMeta.handle || 'unbound'}, dryRun=${dryRun}, once=${runOnce}, ` +
+    `Meridian VWAP Alpha v3.1 started (handle=@${bindMeta.handle || 'unbound'}, dryRun=${dryRun}, once=${runOnce}, ` +
       `commit8=${commit8}, seq=${persisted.seq}, activePoll=${activePollSec}s, idlePoll=${idlePollSec}s)`,
   );
 

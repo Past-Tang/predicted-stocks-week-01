@@ -14,30 +14,42 @@ export const DEFAULT_RISK_CONFIG = {
   maxGrossExposure: 0.25,
   maxSinglePositionWeight: 0.075,
   maxConcurrentPositions: 4,
-  // Signal & microstructure entry gates
-  minKaufmanEr: 0.28,
-  minSignalScore: 0.48,
-  maxEntrySpreadBps: 6.0,
-  rebalanceWeightBand: 0.015,
-  // Tight daily split stop & 4-tier profit-lock ratchet (vs dayOpenEquity)
+  // Signal & tight-spread anti-churn microstructure gates
+  minKaufmanEr: 0.30,
+  minSignalScore: 0.52,
+  maxEntrySpreadBps: 3.5,
+  rebalanceWeightBand: 0.045,
+  symbolCooldownMs: 45 * 60 * 1000,
+  minRebalanceIntervalMs: 15 * 60 * 1000,
+  // Par-aware final-day profit-lock ratchet ($100,000 starting equity + 5-split rf hurdle awareness)
+  raceStartEquity: 100_000,
+  parNoHaltBelowEquity: 100_050,
+  parArmEquity: 100_055,
+  parMinLockEquity: 100_025,
+  parTrailDollars: 45,
+  mppmSafetyBufferDollars: 20,
+  mppmArmBufferDollars: 45,
+  // Disciplined daily split hard stop (-0.22% from dayOpenEquity -> ~$220 max Wednesday risk)
   hardDailyStopFrac: -0.0022,
   ratchetTiers: [
-    { arm: 0.0012, lock: 0.0005 },
-    { arm: 0.0025, lock: 0.0015 },
-    { arm: 0.0048, lock: 0.0033 },
-    { arm: 0.0085, lock: 0.0062 },
+    { arm: 0.0018, lock: 0.0008 },
+    { arm: 0.0032, lock: 0.0020 },
+    { arm: 0.0052, lock: 0.0036 },
+    { arm: 0.0085, lock: 0.0065 },
   ],
   highProfitTrailArmFrac: 0.0110,
-  highProfitTrailGapFrac: 0.0022,
-  // Per-position 1x risk guard
-  positionHardStopFrac: -0.0075,
-  minHoldMinutesForSoftExit: 8,
-  maxReentriesPerDay: 3,
+  highProfitTrailGapFrac: 0.0020,
+  // Per-position 1x risk guard & winner giveback shield
+  positionHardStopFrac: -0.0068,
+  positionTrailArmFrac: 0.0085,
+  positionTrailGapFrac: 0.0038,
+  minHoldMinutesForSoftExit: 12,
+  maxReentriesPerDay: 2,
   // Session window gates (America/New_York)
   openingSkipMinutes: 15,
   eodFlattenMinutesNormal: 10,
-  eodFlattenMinutesFinalDay: 15,
-  noNewEntriesMinutesBeforeClose: 25,
+  eodFlattenMinutesFinalDay: 10,
+  noNewEntriesMinutesBeforeClose: 30,
 };
 
 function clamp(v, lo, hi) {
@@ -61,8 +73,11 @@ export function createFreshDayBracket(todayKey, equity) {
   return {
     day: todayKey,
     dayOpenEquity: equity,
+    racePeakEquity: equity,
     peakDayPnl: 0,
     lockedFloorPnl: null,
+    lockedFloorEquity: null,
+    mppmParEquity: 100_000,
     dailyHalted: false,
     haltReason: null,
     reentriesToday: 0,
@@ -72,24 +87,78 @@ export function createFreshDayBracket(todayKey, equity) {
 }
 
 /**
- * Update monotonic 4-tier intraday profit-lock ratchet & -0.22% hard daily stop-loss state.
+ * Closed-form final-split close_equity required for 5-split MPPM(gamma=10) > 0 given prior completed splits.
+ * When priorSplits is empty (or rf == 0 on $100k), returns $100,000.00; with 4 prior splits carrying
+ * daily rf ~ 0.00016984 and open_equity = $99,858.27, returns ~$100,089.22 so we never lock negative MPPM(10)!
  */
-export function updateIntradayBracketState(dayState, equity, config = DEFAULT_RISK_CONFIG) {
+export function computeExactMppmParEquity(
+  priorSplits = [],
+  dayOpenEquity = 100_000,
+  todayRf = 0.00016984127,
+  gamma = 10,
+) {
+  if (!Array.isArray(priorSplits) || priorSplits.length === 0) {
+    return 100_000;
+  }
+  const T = priorSplits.length + 1;
+  let sumPriorG = 0;
+  for (const s of priorSplits) {
+    const r = Number(s.return ?? 0);
+    const rf = Number(s.rf ?? 0);
+    if (1 + r <= 0) return Infinity;
+    sumPriorG += ((1 + r) / (1 + rf)) ** (1 - gamma);
+  }
+  const remainingBudgetG = T - sumPriorG;
+  if (remainingBudgetG <= 0) return Infinity;
+  const requiredGrossExcess = remainingBudgetG ** (1 / (1 - gamma));
+  const requiredCloseEq = dayOpenEquity * (1 + todayRf) * requiredGrossExcess;
+  return Math.max(100_000, requiredCloseEq);
+}
+
+/**
+ * Update 2-Stage Par-Aware Final-Day Profit-Lock Ratchet & -0.22% Hard Daily Stop-Loss.
+ *   - Stage 0 (Below Par): NEVER trigger a profit-lock halt while `equity < $100,050.00`!
+ *   - Stage A (Raw Par Cross >= $100,055.00): Immediately arms `Math.max(100025, racePeakEquity - 45)`
+ *     so a green par-crossing rally can never fall back below $100,025.
+ *   - Stage B (5-Split RF-Adjusted MPPM(10) > 0 Hurdle): Once `racePeakEquity >= mppmParEquity + 35`
+ *     (e.g. ~$100,124 on 5 days of rf), permanently ratchets minimum lock floor to
+ *     `Math.max(mppmParEquity + 16, racePeakEquity - 42)` (>= $100,105, strictly mppm_gamma10 > 0!).
+ *   - Hard Daily Stop: `-0.22%` from `dayOpenEquity` flattens 100% to cash immediately.
+ */
+export function updateIntradayBracketState(
+  dayState,
+  equity,
+  config = DEFAULT_RISK_CONFIG,
+  priorSplits = [],
+  todayRf = 0,
+) {
   const openEq = dayState.dayOpenEquity > 0 ? dayState.dayOpenEquity : equity;
   const dayPnlFrac = openEq > 0 ? (equity - openEq) / openEq : 0;
   const peakDayPnl = Math.max(dayState.peakDayPnl ?? 0, dayPnlFrac);
+  const racePeakEquity = Math.max(dayState.racePeakEquity ?? openEq, equity);
+
+  const mppmParEquity = computeExactMppmParEquity(priorSplits, openEq, todayRf, config.gamma);
+  const parNoHaltBelow = config.parNoHaltBelowEquity ?? 100_050;
+  const stageAArm = config.parArmEquity ?? 100_055;
+  const stageAMinLock = config.parMinLockEquity ?? 100_025;
+  const trailDollars = config.parTrailDollars ?? 45;
+
+  const stageBArm = Math.max(stageAArm, mppmParEquity + 38);
+  const stageBMinLock = Math.max(stageAMinLock, mppmParEquity + 18);
+
+  let lockedFloorEquity = dayState.lockedFloorEquity ?? null;
+  if (racePeakEquity >= stageAArm) {
+    const stageAFloor = Math.max(stageAMinLock, racePeakEquity - trailDollars);
+    lockedFloorEquity = Math.max(lockedFloorEquity ?? -Infinity, stageAFloor);
+  }
+  if (racePeakEquity >= stageBArm) {
+    const stageBFloor = Math.max(stageBMinLock, racePeakEquity - 42);
+    lockedFloorEquity = Math.max(lockedFloorEquity ?? -Infinity, stageBFloor);
+  }
 
   let lockedFloorPnl = dayState.lockedFloorPnl ?? null;
-  for (const tier of config.ratchetTiers) {
-    if (peakDayPnl >= tier.arm) {
-      lockedFloorPnl = Math.max(lockedFloorPnl ?? -Infinity, tier.lock);
-    }
-  }
-  if (peakDayPnl >= config.highProfitTrailArmFrac) {
-    lockedFloorPnl = Math.max(
-      lockedFloorPnl ?? -Infinity,
-      peakDayPnl - config.highProfitTrailGapFrac,
-    );
+  if (racePeakEquity >= stageAArm && lockedFloorEquity !== null && openEq > 0) {
+    lockedFloorPnl = Math.max(lockedFloorPnl ?? -Infinity, (lockedFloorEquity - openEq) / openEq);
   }
 
   let dailyHalted = Boolean(dayState.dailyHalted);
@@ -99,9 +168,14 @@ export function updateIntradayBracketState(dayState, equity, config = DEFAULT_RI
     if (dayPnlFrac <= config.hardDailyStopFrac) {
       dailyHalted = true;
       haltReason = `hard_daily_stop (${(dayPnlFrac * 100).toFixed(3)}% <= ${(config.hardDailyStopFrac * 100).toFixed(2)}%)`;
-    } else if (lockedFloorPnl !== null && dayPnlFrac <= lockedFloorPnl) {
+    } else if (
+      equity >= parNoHaltBelow - 100 &&
+      lockedFloorEquity !== null &&
+      racePeakEquity >= stageAArm &&
+      equity <= lockedFloorEquity
+    ) {
       dailyHalted = true;
-      haltReason = `profit_lock_ratchet (+${(dayPnlFrac * 100).toFixed(3)}% <= floor +${(lockedFloorPnl * 100).toFixed(2)}%, peak +${(peakDayPnl * 100).toFixed(2)}%)`;
+      haltReason = `par_profit_lock_ratchet (eq=$${equity.toFixed(2)} <= floor=$${lockedFloorEquity.toFixed(2)}, peak=$${racePeakEquity.toFixed(2)}, mppmPar=$${mppmParEquity.toFixed(2)})`;
     }
   }
 
@@ -109,6 +183,11 @@ export function updateIntradayBracketState(dayState, equity, config = DEFAULT_RI
     ...dayState,
     dayPnlFrac,
     peakDayPnl,
+    racePeakEquity,
+    mppmParEquity,
+    effectiveArmEquity: stageAArm,
+    effectiveMinLockEquity: racePeakEquity >= stageBArm ? stageBMinLock : stageAMinLock,
+    lockedFloorEquity,
     lockedFloorPnl,
     dailyHalted,
     haltReason,
@@ -145,19 +224,24 @@ export function evaluateOpenPositionStops({
     nextEntries[symbol] = { entryPrice: entryBase, peakPrice, openedAtMs };
 
     const gainFromEntry = entryBase > 0 ? (livePrice - entryBase) / entryBase : 0;
+    const peakGain = entryBase > 0 ? (peakPrice - entryBase) / entryBase : 0;
+    const givebackFromPeak = peakPrice > 0 ? (livePrice - peakPrice) / peakPrice : 0;
     const heldMinutes = (Date.now() - openedAtMs) / 60000;
     const sig = sigBySymbol.get(symbol);
 
     const hitHardStop = gainFromEntry <= config.positionHardStopFrac;
-    const minSoftHold = config.minHoldMinutesForSoftExit ?? 8;
+    const hitPosTrail =
+      peakGain >= (config.positionTrailArmFrac ?? 0.0085) &&
+      givebackFromPeak <= -(config.positionTrailGapFrac ?? 0.0038);
+    const minSoftHold = config.minHoldMinutesForSoftExit ?? 12;
     const hitVwapBreak =
       heldMinutes >= minSoftHold && sig ? sig.vwapZ <= -0.25 && !sig.bullAligned : false;
 
-    if (hitHardStop || hitVwapBreak) {
+    if (hitHardStop || hitPosTrail || hitVwapBreak) {
       triggeredExits.add(symbol);
       nextStopped[symbol] = {
         atPrice: livePrice,
-        reason: hitHardStop ? 'pos_hard_stop' : 'vwap_trend_break',
+        reason: hitHardStop ? 'pos_hard_stop' : hitPosTrail ? 'pos_trail_lock' : 'vwap_trend_break',
         ts: Date.now(),
       };
       reentriesToday += 1;
@@ -197,8 +281,8 @@ export function shouldFlattenForClose({
   if (Number.isFinite(minutesToClose) && minutesToClose <= threshold) {
     return true;
   }
-  // Explicit 15:50 America/New_York wall-clock backstop (15:45 on final day 2026-12-30)
-  const nyCutoff = todayKey === '2026-12-30' ? 15 * 60 + 45 : 15 * 60 + 50;
+  // Mandatory 15:50 America/New_York (20:50Z) 100% cash EOD flatten backstop
+  const nyCutoff = 15 * 60 + 50;
   if (Number.isFinite(nyMinutesOfDay) && nyMinutesOfDay >= nyCutoff) {
     return true;
   }
@@ -263,6 +347,7 @@ export function buildV3Portfolio({
   // Select up to 4 uncorrelated bucket leaders
   const selected = [];
   const usedBuckets = new Set();
+  const cooldownMs = config.symbolCooldownMs ?? 45 * 60 * 1000;
 
   for (const sig of signals) {
     if (selected.length >= config.maxConcurrentPositions) break;
@@ -270,17 +355,21 @@ export function buildV3Portfolio({
 
     const currentlyHeld = (positions.get(sig.symbol)?.qty ?? 0) > 0;
     const stopRec = dayState.stoppedSymbols?.[sig.symbol];
-    if (stopRec && Date.now() - stopRec.ts < 30 * 60 * 1000) continue;
+    if (!currentlyHeld && stopRec && Date.now() - stopRec.ts < cooldownMs) continue;
 
-    // Enforce tight <= 6.0 bps spread filter on fresh entries
+    // Enforce tight <= 3.5 bps spread filter on fresh entries
     const spreadOk =
       currentlyHeld ||
       (sig.spreadBps !== null && sig.spreadBps <= config.maxEntrySpreadBps);
     if (!spreadOk) continue;
 
     if (currentlyHeld) {
-      // Hold open winner while still above VWAP or positive EMA structure (hysteresis prevents churn)
-      if (sig.vwapZ < -0.10 || !sig.regimePermitted) continue;
+      // Hold open winner with wide hysteresis (prevents 20s VWAP wiggle round-trips);
+      // evaluateOpenPositionStops enforces the 12m hold + -0.25 vwapZ / -0.68% stop!
+      const openedAtMs = dayState.positionEntries?.[sig.symbol]?.openedAtMs ?? 0;
+      const heldMin = openedAtMs > 0 ? (Date.now() - openedAtMs) / 60000 : 99;
+      if (heldMin >= (config.minHoldMinutesForSoftExit ?? 12) && sig.vwapZ < -0.20) continue;
+      if (!sig.regimePermitted) continue;
     } else {
       if (!allowFreshEntries) continue;
       if (sig.kaufmanEr < config.minKaufmanEr || sig.score < config.minSignalScore) continue;

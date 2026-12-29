@@ -166,14 +166,19 @@ export function computeIntradayEmaAlignment(snap) {
         : closes5m;
   const kaufmanEr = computeKaufmanEr(erCloses, Math.min(12, Math.max(6, erCloses.length - 1)));
 
-  const bullAligned = snap.price > emaFast5m && emaFast5m >= emaSlow15m * 0.9998;
-  const bearAligned = snap.price < emaFast5m && emaFast5m <= emaSlow15m * 1.0002;
+  const bullAligned = snap.price > emaFast5m && emaFast5m >= emaSlow15m * 1.0001;
+  const bearAligned = snap.price < emaFast5m && emaFast5m <= emaSlow15m * 0.9999;
   const emaSpreadPct = emaSlow15m > 0 ? (emaFast5m - emaSlow15m) / emaSlow15m : 0;
+
+  // Require positive 15-minute price displacement to filter flat sideways micro-oscillations
+  const anchor15m = closes5m.length >= 4 ? closes5m[closes5m.length - 4] : closes5m[0];
+  const ret15m = anchor15m > 0 ? (snap.price - anchor15m) / anchor15m : 0;
 
   return {
     emaFast5m,
     emaSlow15m,
     emaSpreadPct,
+    ret15m,
     bullAligned,
     bearAligned,
     kaufmanEr,
@@ -228,7 +233,7 @@ export function evaluateV3Signals(snapshots, minEr = 0.28) {
       snap.minuteBars?.length >= 6 ? snap.minuteBars : snap.intradayBars,
     );
     const { vwap, vwapZ } = computeSessionVwap(sessionBars, snap.price, dailyVol);
-    const { emaFast5m, emaSlow15m, emaSpreadPct, bullAligned, kaufmanEr } =
+    const { emaFast5m, emaSlow15m, emaSpreadPct, ret15m, bullAligned, kaufmanEr } =
       computeIntradayEmaAlignment(snap);
     const rsi14 = computeWilderRsi(
       sessionBars.length >= 16 ? sessionBars : snap.intradayBars,
@@ -241,7 +246,6 @@ export function evaluateV3Signals(snapshots, minEr = 0.28) {
     const dEma20 = ema(dailyCloses, 20);
     const multiDayUp = dEma20 > 0 ? snap.price >= dEma20 * 0.992 && dEma10 >= dEma20 * 0.995 : true;
 
-    // 1x inverse ETFs (SH, PSQ) are ONLY permitted when broad market regime is cleanly bearish!
     let regimePermitted = true;
     let effectiveEr = kaufmanEr;
     if (snap.tier === 'inverse_1x') {
@@ -252,19 +256,19 @@ export function evaluateV3Signals(snapshots, minEr = 0.28) {
         effectiveEr = Math.max(kaufmanEr, drvEma.kaufmanEr);
       }
     } else if (snap.tier === 'index' || snap.tier === 'megacap') {
-      // Block long equity beta when broad market is in a clean bearish downtrend
       regimePermitted = !marketRegime.isCleanBear;
     }
 
-    // Strict entry quality criteria: above VWAP, 5m/15m EMA aligned, ER >= minEr.
-    // Inverse 1x hedges (SH/PSQ) activate during sustained index breakdowns where vwapZ reaches 2.5..3.5.
-    const maxVwapZ = snap.tier === 'inverse_1x' ? 3.80 : 2.65;
-    const vwapAligned = snap.price > vwap && vwapZ >= 0.10 && vwapZ <= maxVwapZ;
-    const rsiOk = snap.tier === 'inverse_1x' ? rsi14 >= 48 : rsi14 >= 44 && rsi14 <= 92;
+    // Strict entry quality criteria: decisively above VWAP, 5m/15m EMA aligned, positive 15m drift, ER >= minEr.
+    const maxVwapZ = snap.tier === 'inverse_1x' ? 3.80 : 2.50;
+    const minVwapZ = 0.14;
+    const vwapAligned = snap.price > vwap && vwapZ >= minVwapZ && vwapZ <= maxVwapZ;
+    const driftOk = ret15m > 0.0004;
+    const rsiOk = snap.tier === 'inverse_1x' ? rsi14 >= 48 : rsi14 >= 46 && rsi14 <= 88;
     const erOk = effectiveEr >= minEr;
 
     let score = 0;
-    if (regimePermitted && vwapAligned && bullAligned && erOk && rsiOk) {
+    if (regimePermitted && vwapAligned && bullAligned && driftOk && erOk && rsiOk) {
       const erTerm = 0.45 * clamp((effectiveEr - minEr) / (0.75 - minEr), 0, 1.2) + 0.25;
       const vwapTerm = 0.24 * clamp(vwapZ, 0.1, 1.6);
       const slopeTerm = 0.22 * clamp(emaSpreadPct / Math.max(0.0015, dailyVol * 0.4), 0, 1.8);
