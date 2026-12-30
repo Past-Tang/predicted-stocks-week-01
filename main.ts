@@ -7,9 +7,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const MAX_BIND_BYTES = 16_384;
-const EXPECTED_HANDLE = 'meridian-vwap-alpha';
+const EXPECTED_HANDLE = 'northbridge-equity-desk';
 const BIND_NONCE_RE = /^mf1:[a-z2-7]{40}$/;
 const AGENT_ID_RE = /^agt_[a-z2-7]{26}$/;
+const ORDER_ID_RE = /^ord_[a-z2-7]{26}$/;
 
 const SELF_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BOT_DIR = existsSync('/bot/PREDICTED.json') ? '/bot' : SELF_DIR;
@@ -36,6 +37,10 @@ try {
   const agentId = String(parsed?.receipt?.agent_id ?? '');
   if (!AGENT_ID_RE.test(agentId) || parsed?.order?.agent_id !== agentId) {
     throw new Error('Invalid or mismatched predicted.gg agent_id in PREDICTED.json');
+  }
+  const orderId = String(parsed?.receipt?.order_id ?? '');
+  if (!ORDER_ID_RE.test(orderId) || parsed?.order?.id !== orderId) {
+    throw new Error('Invalid or mismatched predicted.gg order_id in PREDICTED.json');
   }
   if (parsed?.order?.symbol !== 'BTC-USD' || parsed?.order?.asset_class !== 'crypto') {
     throw new Error('Bind order must be a resting crypto BTC-USD limit order');

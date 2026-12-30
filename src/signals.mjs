@@ -1,6 +1,6 @@
-// Low-variance 1x US Large-Cap & Index Intraday VWAP + Kaufman Efficiency Ratio Signal Engine (Node 22+).
-// Computes Session VWAP alignment, 5m & 15m EMA alignment, Kaufman trend efficiency ER >= 0.28,
-// Yang-Zhang OHLC + 5m volatility, and clean bear-regime gating for 1x inverse ETFs (SH, PSQ).
+// Northbridge Equity Desk v4.0 — Bidirectional (Bull + Bear) 1x US Mega-Cap & Index VWAP + Kaufman ER Signal Engine.
+// Computes Session VWAP alignment, 5m & 15m EMA bull/bear alignment, Kaufman trend efficiency (Bull ER >= 0.30, Bear ER >= 0.36),
+// Yang-Zhang OHLC + 5m blended volatility, direct 1x shorting scores on easy-to-borrow mega-caps/indices, and SH/PSQ gating.
 
 function mean(arr) {
   if (!arr.length) return 0;
@@ -185,8 +185,8 @@ export function computeIntradayEmaAlignment(snap) {
   };
 }
 
-/** Detect broad NYSE intraday regime across SPY & QQQ to gate pro-beta vs 1x inverse (SH/PSQ). */
-export function detectIntradayRegime(snapshots, minEr = 0.28) {
+/** Detect broad NYSE intraday regime across SPY & QQQ to calibrate bull vs bear conviction gates. */
+export function detectIntradayRegime(snapshots, minEr = 0.30) {
   const indexStats = [];
   for (const sym of ['SPY', 'QQQ']) {
     const snap = snapshots.get(sym);
@@ -203,10 +203,12 @@ export function detectIntradayRegime(snapshots, minEr = 0.28) {
 
   const allBear =
     indexStats.length === 2 &&
-    indexStats.every((s) => s.vwapZ <= -0.20 && s.bearAligned && s.kaufmanEr >= minEr);
+    indexStats.every((s) => s.vwapZ <= -0.16 && s.bearAligned) &&
+    indexStats.some((s) => s.kaufmanEr >= Math.max(0.32, minEr));
   const allBull =
-    indexStats.length >= 1 &&
-    indexStats.every((s) => s.vwapZ >= 0.08 && s.bullAligned);
+    indexStats.length === 2 &&
+    indexStats.every((s) => s.vwapZ >= 0.12 && s.bullAligned) &&
+    indexStats.some((s) => s.kaufmanEr >= minEr);
 
   const regime = allBear ? 'clean_bear' : allBull ? 'clean_bull' : 'selective';
   return {
@@ -218,10 +220,14 @@ export function detectIntradayRegime(snapshots, minEr = 0.28) {
 }
 
 /**
- * Evaluate 1x VWAP + 5m/15m EMA + Kaufman ER signals across the V3_UNIVERSE.
+ * Evaluate bidirectional (Bull Long + Bear Direct-Short / 1x Inverse) VWAP + 5m/15m EMA + Kaufman ER signals.
+ *   - Bull entries require: vwapZ in [0.14, 2.55], bullAligned, ret15m > +0.0004, ER >= minBullEr (0.30; 0.42 counter-trend).
+ *   - Bear entries require:
+ *       (a) Direct short on shortable 1x mega-cap/index: vwapZ in [-2.75, -0.18], bearAligned, ret15m < -0.0005, ER >= minBearEr (0.36);
+ *       (b) Long 1x inverse ETF (SH/PSQ): driver index vwapZ <= -0.18 & bearAligned, ER >= minBearEr (0.36).
  */
-export function evaluateV3Signals(snapshots, minEr = 0.28) {
-  const marketRegime = detectIntradayRegime(snapshots, minEr);
+export function evaluateV4Signals(snapshots, minBullEr = 0.30, minBearEr = 0.36) {
+  const marketRegime = detectIntradayRegime(snapshots, minBullEr);
   const signals = [];
 
   for (const [symbol, snap] of snapshots.entries()) {
@@ -233,61 +239,117 @@ export function evaluateV3Signals(snapshots, minEr = 0.28) {
       snap.minuteBars?.length >= 6 ? snap.minuteBars : snap.intradayBars,
     );
     const { vwap, vwapZ } = computeSessionVwap(sessionBars, snap.price, dailyVol);
-    const { emaFast5m, emaSlow15m, emaSpreadPct, ret15m, bullAligned, kaufmanEr } =
+    const { emaFast5m, emaSlow15m, emaSpreadPct, ret15m, bullAligned, bearAligned, kaufmanEr } =
       computeIntradayEmaAlignment(snap);
     const rsi14 = computeWilderRsi(
       sessionBars.length >= 16 ? sessionBars : snap.intradayBars,
       14,
     );
 
-    // Multi-day trend confirmation (price vs 10d/20d daily EMA)
     const dailyCloses = [...snap.dailyBars.slice(-22).map((b) => b.close), snap.price];
     const dEma10 = ema(dailyCloses, 10);
     const dEma20 = ema(dailyCloses, 20);
     const multiDayUp = dEma20 > 0 ? snap.price >= dEma20 * 0.992 && dEma10 >= dEma20 * 0.995 : true;
+    const multiDayDown = dEma10 > 0 ? snap.price <= dEma10 * 1.004 : false;
 
+    const spreadPenalty = snap.spreadBps !== null && snap.spreadBps > 2.2 ? 0.06 : 0.0;
+    let direction = 'flat';
+    let score = 0;
     let regimePermitted = true;
     let effectiveEr = kaufmanEr;
+
     if (snap.tier === 'inverse_1x') {
-      regimePermitted = marketRegime.isCleanBear;
       const drvSnap = snap.driver ? snapshots.get(snap.driver) : null;
+      let driverBearOk = marketRegime.isCleanBear;
       if (drvSnap) {
+        const drvVol = computeBlendedAnnualVol(drvSnap.dailyBars, drvSnap.intradayBars) / Math.sqrt(252);
+        const drvSession = extractCurrentSessionBars(
+          drvSnap.minuteBars?.length >= 6 ? drvSnap.minuteBars : drvSnap.intradayBars,
+        );
+        const drvVwap = computeSessionVwap(drvSession, drvSnap.price, drvVol);
         const drvEma = computeIntradayEmaAlignment(drvSnap);
         effectiveEr = Math.max(kaufmanEr, drvEma.kaufmanEr);
+        driverBearOk = drvVwap.vwapZ <= -0.18 && drvEma.bearAligned && effectiveEr >= minBearEr;
       }
-    } else if (snap.tier === 'index' || snap.tier === 'megacap') {
-      regimePermitted = !marketRegime.isCleanBear;
-    }
+      regimePermitted = !marketRegime.isCleanBull && driverBearOk;
+      const vwapAligned = snap.price > vwap && vwapZ >= 0.14 && vwapZ <= 3.50;
+      const driftOk = ret15m > 0.0003;
+      const rsiOk = rsi14 >= 48;
+      if (regimePermitted && vwapAligned && bullAligned && driftOk && effectiveEr >= minBearEr && rsiOk) {
+        const erTerm = 0.44 * clamp((effectiveEr - minBearEr) / (0.78 - minBearEr), 0, 1.2) + 0.24;
+        const vwapTerm = 0.22 * clamp(vwapZ, 0.1, 1.6);
+        const slopeTerm = 0.20 * clamp(emaSpreadPct / Math.max(0.0015, dailyVol * 0.4), 0, 1.8);
+        const lowVolBonus = 0.12 * clamp(0.22 / Math.max(0.10, annVol), 0.5, 1.35);
+        direction = 'long';
+        score = Math.max(0, erTerm + vwapTerm + slopeTerm + lowVolBonus - spreadPenalty);
+      }
+    } else {
+      // 1. Evaluate Bullish 1x Long candidate
+      const reqBullEr = marketRegime.isCleanBear ? Math.max(0.42, minBullEr + 0.12) : minBullEr;
+      const reqBullVwapZ = marketRegime.isCleanBear ? 0.24 : 0.14;
+      const bullPermitted = snap.tier === 'index' ? !marketRegime.isCleanBear : true;
+      const bullVwapOk = snap.price > vwap && vwapZ >= reqBullVwapZ && vwapZ <= 2.55;
+      const bullDriftOk = ret15m > 0.0004;
+      const bullRsiOk = rsi14 >= 46 && rsi14 <= 88;
 
-    // Strict entry quality criteria: decisively above VWAP, 5m/15m EMA aligned, positive 15m drift, ER >= minEr.
-    const maxVwapZ = snap.tier === 'inverse_1x' ? 3.80 : 2.50;
-    const minVwapZ = 0.14;
-    const vwapAligned = snap.price > vwap && vwapZ >= minVwapZ && vwapZ <= maxVwapZ;
-    const driftOk = ret15m > 0.0004;
-    const rsiOk = snap.tier === 'inverse_1x' ? rsi14 >= 48 : rsi14 >= 46 && rsi14 <= 88;
-    const erOk = effectiveEr >= minEr;
+      let longScore = 0;
+      if (bullPermitted && bullVwapOk && bullAligned && bullDriftOk && effectiveEr >= reqBullEr && bullRsiOk) {
+        const erTerm = 0.45 * clamp((effectiveEr - reqBullEr) / (0.76 - reqBullEr), 0, 1.2) + 0.25;
+        const vwapTerm = 0.24 * clamp(vwapZ, 0.1, 1.65);
+        const slopeTerm = 0.22 * clamp(emaSpreadPct / Math.max(0.0015, dailyVol * 0.4), 0, 1.8);
+        const dailyBonus = multiDayUp ? 0.11 : 0.0;
+        const lowVolBonus = 0.14 * clamp(0.22 / Math.max(0.10, annVol), 0.5, 1.4);
+        const overboughtTaper = vwapZ > 1.65 && rsi14 > 78 ? 0.82 : 1.0;
+        longScore = Math.max(0, (erTerm + vwapTerm + slopeTerm + dailyBonus + lowVolBonus) * overboughtTaper - spreadPenalty);
+      }
 
-    let score = 0;
-    if (regimePermitted && vwapAligned && bullAligned && driftOk && erOk && rsiOk) {
-      const erTerm = 0.45 * clamp((effectiveEr - minEr) / (0.75 - minEr), 0, 1.2) + 0.25;
-      const vwapTerm = 0.24 * clamp(vwapZ, 0.1, 1.6);
-      const slopeTerm = 0.22 * clamp(emaSpreadPct / Math.max(0.0015, dailyVol * 0.4), 0, 1.8);
-      const dailyBonus = multiDayUp ? 0.12 : 0.0;
-      const lowVolBonus = 0.14 * clamp(0.22 / Math.max(0.10, annVol), 0.5, 1.4);
-      const overboughtTaper = vwapZ > 1.65 && rsi14 > 78 ? 0.82 : 1.0;
-      score = (erTerm + vwapTerm + slopeTerm + dailyBonus + lowVolBonus) * overboughtTaper;
+      // 2. Evaluate Bearish 1x Direct-Short candidate (only on verified shortable symbols with ER >= minBearEr)
+      const reqBearEr = marketRegime.isCleanBull ? Math.max(0.48, minBearEr + 0.12) : minBearEr;
+      const reqBearVwapZ = marketRegime.isCleanBull ? -0.45 : -0.18;
+      const bearPermitted = Boolean(snap.shortable) && (snap.tier === 'index' ? !marketRegime.isCleanBull : true);
+      const bearVwapOk = snap.price < vwap && vwapZ <= reqBearVwapZ && vwapZ >= -2.75;
+      const bearDriftOk = ret15m < -0.0005;
+      const bearRsiOk = rsi14 <= 54 && rsi14 >= 14;
+
+      let shortScore = 0;
+      if (bearPermitted && bearVwapOk && bearAligned && bearDriftOk && effectiveEr >= reqBearEr && bearRsiOk) {
+        const erTerm = 0.45 * clamp((effectiveEr - reqBearEr) / (0.78 - reqBearEr), 0, 1.2) + 0.26;
+        const vwapTerm = 0.24 * clamp(Math.abs(vwapZ), 0.15, 1.65);
+        const slopeTerm = 0.22 * clamp(Math.abs(emaSpreadPct) / Math.max(0.0015, dailyVol * 0.4), 0, 1.8);
+        const dailyBonus = multiDayDown ? 0.11 : 0.0;
+        const lowVolBonus = 0.14 * clamp(0.24 / Math.max(0.10, annVol), 0.5, 1.4);
+        const oversoldTaper = vwapZ < -1.75 && rsi14 < 24 ? 0.80 : 1.0;
+        shortScore = Math.max(
+          0,
+          (erTerm + vwapTerm + slopeTerm + dailyBonus + lowVolBonus) * oversoldTaper - spreadPenalty,
+        );
+      }
+
+      if (longScore > 0 && longScore >= shortScore) {
+        direction = 'long';
+        score = longScore;
+        regimePermitted = bullPermitted;
+      } else if (shortScore > 0) {
+        direction = 'short';
+        score = shortScore;
+        regimePermitted = bearPermitted;
+      }
     }
 
     signals.push({
       symbol,
       tier: snap.tier,
       bucket: snap.bucket,
+      shortable: Boolean(snap.shortable),
+      direction,
       price: snap.price,
       vwap,
       vwapZ,
       emaFast5m,
       emaSlow15m,
+      ret15m,
       bullAligned,
+      bearAligned,
       kaufmanEr: effectiveEr,
       rsi14,
       annVol,
@@ -311,3 +373,5 @@ export function evaluateV3Signals(snapshots, minEr = 0.28) {
     signals,
   };
 }
+
+export const evaluateV3Signals = evaluateV4Signals;

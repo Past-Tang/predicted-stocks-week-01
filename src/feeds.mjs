@@ -6,24 +6,29 @@
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-// Verified 1x ultra-liquid tight-spread (<2 bps) US mega-cap & index universe on predicted.gg (ALPACA_SIP)
-// Pruned SH/PSQ/TLT/GLD/AVGO after Tuesday tape audit showed 100% of net drag came from inverse/wide-spread churn.
-export const V3_UNIVERSE = [
-  // Broad 1x US Index ETFs (share BROAD_US_INDEX bucket so SPY & QQQ never double-stack 0.93-corr index beta)
-  { symbol: 'SPY', tier: 'index', bucket: 'BROAD_US_INDEX', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
-  { symbol: 'QQQ', tier: 'index', bucket: 'BROAD_US_INDEX', kind: 'etf', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
-  // Top-6 Ultra-Liquid Tight-Spread 1x Mega-Cap US Leaders (grouped by uncorrelated sector bucket)
-  { symbol: 'NVDA', tier: 'megacap', bucket: 'SEMIS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
-  { symbol: 'AAPL', tier: 'megacap', bucket: 'CONSUMER_TECH', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
-  { symbol: 'MSFT', tier: 'megacap', bucket: 'ENTERPRISE_CLOUD', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
-  { symbol: 'AMZN', tier: 'megacap', bucket: 'ECOMMERCE_CLOUD', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
-  { symbol: 'META', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.068 },
-  { symbol: 'GOOGL', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
+// Verified 1x ultra-liquid US mega-cap, broad index, and 1x inverse index universe on predicted.gg (ALPACA_SIP).
+// All 8 core mega-caps & broad indices are verified shortable + easy_to_borrow on predicted.gg; SH & PSQ provide
+// long-only 1x inverse index expression inside BROAD_US_INDEX (preventing simultaneous long/short index overlap).
+export const V4_UNIVERSE = [
+  // Broad 1x US Index ETFs (share BROAD_US_INDEX bucket so SPY, QQQ, SH, and PSQ never self-overlap)
+  { symbol: 'SPY', tier: 'index', bucket: 'BROAD_US_INDEX', kind: 'etf', shortable: true, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  { symbol: 'QQQ', tier: 'index', bucket: 'BROAD_US_INDEX', kind: 'etf', shortable: true, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  // Top-6 Ultra-Liquid Tight-Spread (<2 bps) 1x Mega-Cap US Leaders (shortable: true, easy_to_borrow: true)
+  { symbol: 'NVDA', tier: 'megacap', bucket: 'SEMIS', kind: 'stocks', shortable: true, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
+  { symbol: 'AAPL', tier: 'megacap', bucket: 'CONSUMER_TECH', kind: 'stocks', shortable: true, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  { symbol: 'MSFT', tier: 'megacap', bucket: 'ENTERPRISE_CLOUD', kind: 'stocks', shortable: true, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.075 },
+  { symbol: 'AMZN', tier: 'megacap', bucket: 'ECOMMERCE_CLOUD', kind: 'stocks', shortable: true, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
+  { symbol: 'META', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', shortable: true, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.068 },
+  { symbol: 'GOOGL', tier: 'megacap', bucket: 'COMM_PLATFORMS', kind: 'stocks', shortable: true, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.070 },
+  // 1x Unlevered Inverse Index ETFs (strictly long-only bearish index alternatives when ER >= 0.36)
+  { symbol: 'SH', tier: 'inverse_1x', driver: 'SPY', bucket: 'BROAD_US_INDEX', kind: 'etf', shortable: false, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.065 },
+  { symbol: 'PSQ', tier: 'inverse_1x', driver: 'QQQ', bucket: 'BROAD_US_INDEX', kind: 'etf', shortable: false, qtyDecimals: 4, minQty: 0.0001, maxWeight: 0.065 },
 ];
 
-export const DEFAULT_UNIVERSE = V3_UNIVERSE;
+export const V3_UNIVERSE = V4_UNIVERSE;
+export const DEFAULT_UNIVERSE = V4_UNIVERSE;
 
-const BY_SYMBOL = new Map(V3_UNIVERSE.map((u) => [u.symbol, u]));
+const BY_SYMBOL = new Map(V4_UNIVERSE.map((u) => [u.symbol, u]));
 
 export function getInstrumentMeta(symbol) {
   if (BY_SYMBOL.has(symbol)) {
@@ -34,6 +39,7 @@ export function getInstrumentMeta(symbol) {
     tier: 'legacy',
     bucket: `LEGACY_${symbol}`,
     kind: 'etf',
+    shortable: false,
     qtyDecimals: 4,
     minQty: 0.0001,
     maxWeight: 0,
@@ -42,7 +48,7 @@ export function getInstrumentMeta(symbol) {
 }
 
 export function buildActiveUniverse(extraHeldSymbols = []) {
-  const list = V3_UNIVERSE.map((u) => ({ ...u, role: 'tradeable' }));
+  const list = V4_UNIVERSE.map((u) => ({ ...u, role: 'tradeable' }));
   const seen = new Set(list.map((u) => u.symbol));
   for (const sym of extraHeldSymbols) {
     if (sym && sym !== 'BTC-USD' && !seen.has(sym)) {

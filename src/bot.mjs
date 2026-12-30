@@ -1,10 +1,10 @@
-// Meridian VWAP Alpha v3 — Low-Variance 1x US Equities MPPM(gamma=10) Daemon (Node 22+, stdlib only).
+// Northbridge Equity Desk v4.0 — Bidirectional (Bull + Bear) 1x US Equities MPPM(gamma=10) Daemon (Node 22+, stdlib only).
 // Features:
-//   - >= 75% USD cash reserve (<= 25% gross 1x stock exposure, <= 7.5% per symbol, max 4 uncorrelated buckets)
-//   - Intraday VWAP + 5m/15m EMA alignment + Kaufman ER >= 0.28 + <= 6 bps live NBBO spread gate
-//   - -0.22% hard daily split stop & 4-tier profit-lock ratchet (+0.12%->+0.05%, +0.25%->+0.15%, +0.48%->+0.33%, +0.85%->+0.62%)
-//   - Skips 09:30–09:45 NY opening noise & auto-flattens 100% to cash at 15:50 America/New_York
-//   - Calibrated $1,750–$3,250 fill-pacing slices to clear >= 14 tagged fills smoothly across Mon–Wed
+//   - >= 75% USD cash/collateral reserve (<= 25% gross long+short 1x stock exposure, <= 7.5% per symbol, max 4 buckets)
+//   - Bidirectional VWAP + 5m/15m EMA alignment + Kaufman ER (Bull >= 0.30, Bear >= 0.36) + <= 3.5 bps live NBBO spread gate
+//   - Final-Day 5-Split rf-Exact Profit-Lock Ratchet: never profit-halts < $100,105; arms Math.max(100096, peak - 32) at >= $100,115
+//   - Disciplined -0.20% (-$200) hard daily split stop, 45m anti-churn cooldown, & mandatory 15:50 ET (20:50Z) 100% cash flatten
+//   - Calibrated $1,850 fill-pacing slices while window_fills < 14 to clear >= 12 clean 100%-tagged fills
 //   - Supports `node src/bot.mjs --dry-run` (0 live orders sent) & triple-locks the mf1: BTC-USD bind order
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -13,9 +13,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { buildActiveUniverse, fetchUniverseSnapshot, getInstrumentMeta } from './feeds.mjs';
-import { evaluateV3Signals } from './signals.mjs';
+import { evaluateV4Signals } from './signals.mjs';
 import {
-  buildV3Portfolio,
+  buildV4Portfolio,
   createFreshDayBracket,
   DEFAULT_RISK_CONFIG,
   evaluateOpenPositionStops,
@@ -30,15 +30,16 @@ const TIME_IN_FORCE = 'day';
 const RACE_FROM = '2026-12-23T04:13:00Z';
 const RACE_TO = '2026-12-30T22:13:00Z';
 
-// Calibrated slice pacing: $2,200 slice ceiling while window_fills < 14 comfortably paces >= 14 ultra-low-spread 1x fills
+// Calibrated slice pacing: $1,850 slice ceiling while window_fills < 14 guarantees >= 12 clean 100%-tagged fills
+// on the very first 3-4 bucket deployment (or 2-bucket round-trip), switching to 1-slice execution once >= 14.
 export const FILL_PACE_TARGET = 14;
-export const PACE_SLICE_MAX_NOTIONAL = 2_200;
+export const PACE_SLICE_MAX_NOTIONAL = 1_850;
 export const NORMAL_SLICE_MAX_NOTIONAL = 7_500;
 const REJECT_BACKOFF_MS = 10 * 60 * 1000;
 
 export function resolveBindMetadata() {
   let handle = process.env.PREDICTED_AGENT_HANDLE?.trim() || '';
-  let orderId = 'ord_db2kzqkegxkqeumroavlk5ha7u';
+  let orderId = 'ord_n6nthhqvk7czlmzslfsk4mxtye';
   let clientOrderId = '';
   try {
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -104,28 +105,35 @@ export function computeAdaptiveSleepSec({
   return idlePollSec;
 }
 
-export function loadPersistedState(statePath, commit8) {
+export function loadPersistedState(statePath, commit8, expectedHandle = '') {
   const fallback = {
+    handle: expectedHandle,
     commit8,
     seq: 0,
     peakEquity: 0,
     ordersPlaced: 0,
     dayBracket: null,
     rejectBackoff: {},
+    lastTradeAt: {},
     lastUpdatedAt: null,
   };
   if (!existsSync(statePath)) return fallback;
   try {
     const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+    if (expectedHandle && parsed.handle && parsed.handle !== expectedHandle) {
+      return fallback;
+    }
     return {
       ...fallback,
       ...parsed,
+      handle: expectedHandle || parsed.handle || '',
       commit8,
       seq: Math.max(0, Number(parsed.seq ?? 0)),
       peakEquity: Math.max(0, Number(parsed.peakEquity ?? 0)),
       ordersPlaced: Math.max(0, Number(parsed.ordersPlaced ?? 0)),
       dayBracket: parsed.dayBracket ?? null,
       rejectBackoff: parsed.rejectBackoff ?? {},
+      lastTradeAt: parsed.lastTradeAt ?? {},
     };
   } catch {
     return fallback;
@@ -221,14 +229,20 @@ export function formatInstrumentQty(rawQty, meta) {
 }
 
 /**
- * Build calibrated child slices ($1,750–$2,500 pacing while windowFills < 14, else single clean slice <= $7,500).
+ * Build calibrated bidirectional child slices ($1,850 pacing while windowFills < 14, else 1 clean slice <= $7,500).
+ * Handles all 4 order actions cleanly without ever crossing zero in a single order:
+ *   - Open/Add Long   (side='buy',  closing=false)
+ *   - Open/Add Short  (side='sell', closing=false)
+ *   - Close/Trim Long (side='sell', closing=true,  heldQty > 0)
+ *   - Cover/Trim Short(side='buy',  closing=true,  heldQty < 0)
  */
 export function buildOrderSlices({
   symbol,
   side,
   totalDeltaNotional,
-  heldQty,
-  heldQtyRaw,
+  heldQty = 0,
+  heldQtyRaw = null,
+  isClosing = null,
   price,
   windowFills = 0,
   urgentMarket = false,
@@ -239,22 +253,36 @@ export function buildOrderSlices({
   const absNotional = Math.abs(totalDeltaNotional);
   if (!(price > 0) || !(absNotional >= 25)) return [];
 
+  const signedHeld = Number(heldQty ?? 0);
+  const absHeldQty = Math.abs(signedHeld);
+  const closing =
+    isClosing !== null
+      ? Boolean(isClosing)
+      : (side === 'sell' && signedHeld > 1e-9) || (side === 'buy' && signedHeld < -1e-9);
+
   const maxSliceNotional =
     windowFills < FILL_PACE_TARGET ? PACE_SLICE_MAX_NOTIONAL : NORMAL_SLICE_MAX_NOTIONAL;
   const sliceCount = Math.max(1, Math.min(4, Math.ceil(absNotional / maxSliceNotional)));
   const payloads = [];
 
-  if (side === 'buy') {
-    const limitPriceNum = Math.ceil(price * (1 + collarBps / 10000) * 100) / 100;
-    const limitPrice = limitPriceNum.toFixed(2);
-    const totalQtyNum = absNotional / limitPriceNum;
+  const limitPriceNum =
+    side === 'buy'
+      ? Math.ceil(price * (1 + collarBps / 10000) * 100) / 100
+      : Math.floor(price * (1 - collarBps / 10000) * 100) / 100;
+  const limitPrice = limitPriceNum.toFixed(2);
+
+  if (!closing) {
+    // Opening or adding to a 1x Long (side='buy') or 1x Short (side='sell')
+    if (side === 'sell' && meta.shortable === false) return [];
+    const refPx = side === 'buy' ? limitPriceNum : price;
+    const totalQtyNum = absNotional / refPx;
     for (let i = 0; i < sliceCount; i++) {
       const qtyStr = formatInstrumentQty(totalQtyNum / sliceCount, meta);
       if (Number(qtyStr) <= 0) continue;
       payloads.push({
         symbol,
         asset_class: ASSET_CLASS,
-        side: 'buy',
+        side,
         type: 'limit',
         qty: qtyStr,
         limit_price: limitPrice,
@@ -264,26 +292,29 @@ export function buildOrderSlices({
     return payloads;
   }
 
-  const desiredSellQty = absNotional / price;
-  const closeAll = desiredSellQty >= heldQty * 0.96 || (heldQty - desiredSellQty) * price < 35;
-  const targetTotalSellQty = closeAll ? heldQty : Math.min(heldQty, desiredSellQty);
-  if (!(targetTotalSellQty > 0)) return [];
+  // Closing/trimming an existing Long (side='sell') or covering/trimming an existing Short (side='buy')
+  if (!(absHeldQty > 0)) return [];
+  const desiredCloseQty = absNotional / price;
+  const closeAll =
+    desiredCloseQty >= absHeldQty * 0.96 || (absHeldQty - desiredCloseQty) * price < 35;
+  const targetTotalCloseQty = closeAll ? absHeldQty : Math.min(absHeldQty, desiredCloseQty);
+  if (!(targetTotalCloseQty > 0)) return [];
 
   const useMarket = urgentMarket && takesMarketOrders;
-  const limitPrice = (Math.floor(price * (1 - collarBps / 10000) * 100) / 100).toFixed(2);
+  const cleanRawAbs = heldQtyRaw ? String(heldQtyRaw).replace(/^-/, '') : '';
 
   if (sliceCount === 1 && closeAll) {
     const exactQty =
-      heldQtyRaw && Number(heldQtyRaw) > 0
-        ? String(heldQtyRaw)
-        : formatInstrumentQty(heldQty, meta);
+      cleanRawAbs && Number(cleanRawAbs) > 0
+        ? cleanRawAbs
+        : formatInstrumentQty(absHeldQty, meta);
     if (Number(exactQty) <= 0) return [];
     return [
       useMarket
         ? {
             symbol,
             asset_class: ASSET_CLASS,
-            side: 'sell',
+            side,
             type: 'market',
             qty: exactQty,
             time_in_force: TIME_IN_FORCE,
@@ -291,7 +322,7 @@ export function buildOrderSlices({
         : {
             symbol,
             asset_class: ASSET_CLASS,
-            side: 'sell',
+            side,
             type: 'limit',
             qty: exactQty,
             limit_price: limitPrice,
@@ -304,8 +335,8 @@ export function buildOrderSlices({
   for (let i = 0; i < sliceCount; i++) {
     const isLast = i === sliceCount - 1;
     const rawSlice = isLast
-      ? Math.max(0, targetTotalSellQty - allocated)
-      : targetTotalSellQty / sliceCount;
+      ? Math.max(0, targetTotalCloseQty - allocated)
+      : targetTotalCloseQty / sliceCount;
     const qtyStr = formatInstrumentQty(rawSlice, meta);
     const qtyNum = Number(qtyStr);
     if (!(qtyNum > 0)) continue;
@@ -315,7 +346,7 @@ export function buildOrderSlices({
         ? {
             symbol,
             asset_class: ASSET_CLASS,
-            side: 'sell',
+            side,
             type: 'market',
             qty: qtyStr,
             time_in_force: TIME_IN_FORCE,
@@ -323,7 +354,7 @@ export function buildOrderSlices({
         : {
             symbol,
             asset_class: ASSET_CLASS,
-            side: 'sell',
+            side,
             type: 'limit',
             qty: qtyStr,
             limit_price: limitPrice,
@@ -337,7 +368,7 @@ export function buildOrderSlices({
 export async function runCycle(ctx) {
   const { baseUrl, apiKey, bindMeta, commit8, dryRun, statePath, persisted, riskConfig } = ctx;
 
-  let equity = Number(process.env.DRY_RUN_EQUITY ?? '99858.27');
+  let equity = Number(process.env.DRY_RUN_EQUITY ?? '100000.00');
   let clockIso = process.env.DRY_RUN_TIME?.trim() || new Date().toISOString();
   let nyseRegularOpen = dryRun;
   let takesMarketOrders = true;
@@ -372,10 +403,10 @@ export async function runCycle(ctx) {
     for (const p of posPage?.items ?? []) {
       if (p.asset_class === ASSET_CLASS && p.symbol !== 'BTC-USD') {
         const qtyNum = Number(p.qty ?? 0);
-        if (qtyNum > 0) {
+        if (Math.abs(qtyNum) > 1e-9) {
           positions.set(String(p.symbol), {
-            qty: qtyNum,
-            rawQty: String(p.qty),
+            qty: qtyNum, // signed: >0 long, <0 short
+            rawQty: String(p.qty).replace(/^-/, ''),
             avgCost: Number(p.avg_cost ?? 0),
             markPrice: p.mark_price != null ? Number(p.mark_price) : null,
           });
@@ -394,9 +425,11 @@ export async function runCycle(ctx) {
 
   const { nyDay, nyMinutesOfDay, minutesSinceRegularOpen } = getNewYorkSessionClock(clockIso);
   // Extract strictly completed prior splits (< nyDay) & live daily rf for exact 5-split MPPM(10) > 0 par hurdle
+  // Note: intraday partial-day rf accrues toward full daily rf (~0.00016984127), so floor todayRf at 0.00016984127!
   const rawSplits = Array.isArray(winSnap?.splits) ? winSnap.splits : [];
   const priorSplits = rawSplits.filter((s) => String(s.day ?? '') < nyDay);
-  const todayRf = Number(rawSplits.at(-1)?.rf ?? 0.00016984127);
+  const rawTodayRf = Number(rawSplits.at(-1)?.rf ?? 0.00016984127);
+  const todayRf = Math.max(0.00016984127, Number.isFinite(rawTodayRf) ? rawTodayRf : 0.00016984127);
   const minutesSinceOpen =
     dryRun && process.env.DRY_RUN_MIN_SINCE_OPEN
       ? Number(process.env.DRY_RUN_MIN_SINCE_OPEN)
@@ -452,7 +485,11 @@ export async function runCycle(ctx) {
     throw new Error(`Insufficient live market quotes (${snapshots.size} symbols resolved)`);
   }
 
-  const sigEval = evaluateV3Signals(snapshots, riskConfig.minKaufmanEr);
+  const sigEval = evaluateV4Signals(
+    snapshots,
+    riskConfig.minKaufmanEr,
+    riskConfig.minBearKaufmanEr ?? 0.36,
+  );
   const posStopEval = evaluateOpenPositionStops({
     positions,
     snapshots,
@@ -462,7 +499,7 @@ export async function runCycle(ctx) {
   });
   persisted.dayBracket = posStopEval.dayState;
 
-  const plan = buildV3Portfolio({
+  const plan = buildV4Portfolio({
     signals: sigEval.signals,
     snapshots,
     positions,
@@ -482,8 +519,8 @@ export async function runCycle(ctx) {
   });
   const urgentFlatten = Boolean(persisted.dayBracket.dailyHalted || eodFlatten);
 
-  // Late-window min_fills >= 10 pace assurance: if Tue/Wed (nyDay >= 2026-12-29) still has < 12 fills in a valid
-  // non-halted regular session, allocate a low-risk 3.6% ($3,600 -> 2 x $1,800 slices) position in SPY or QQQ when above VWAP.
+  // Bidirectional min_fills >= 12 pace assurance on final session if standby_cash while windowFills < 12:
+  // deploys a low-variance 4.2% ($4,200 -> 3 x $1,400 slices) SPY/QQQ position aligned with Session VWAP sign.
   if (
     !urgentFlatten &&
     plan.mode === 'standby_cash' &&
@@ -494,13 +531,15 @@ export async function runCycle(ctx) {
   ) {
     const fallbackIdx = ['SPY', 'QQQ']
       .map((sym) => sigEval.signals.find((s) => s.symbol === sym))
-      .find((s) => s && s.eligible && s.vwapZ > 0 && (s.spreadBps ?? 99) <= 2.5);
+      .find((s) => s && s.eligible && Math.abs(s.vwapZ) >= 0.05 && (s.spreadBps ?? 99) <= 2.2);
     if (fallbackIdx) {
-      plan.targetWeights.set(fallbackIdx.symbol, 0.036);
-      plan.grossWeight = 0.036;
-      plan.cashReserveWeight = 0.964;
+      const signedPaceW = fallbackIdx.vwapZ < 0 && fallbackIdx.shortable ? -0.042 : 0.042;
+      plan.targetWeights.set(fallbackIdx.symbol, signedPaceW);
+      plan.grossWeight = 0.042;
+      plan.netWeight = signedPaceW;
+      plan.cashReserveWeight = 0.958;
       plan.mode = 'pace_assurance_1x';
-      plan.reason = `min_fills_pace (${fallbackIdx.symbol})`;
+      plan.reason = `min_fills_pace (${signedPaceW < 0 ? '-' : '+'}${fallbackIdx.symbol})`;
     }
   }
 
@@ -509,29 +548,35 @@ export async function runCycle(ctx) {
   const rejectBackoff = persisted.rejectBackoff ?? {};
   const lastTradeAt = persisted.lastTradeAt ?? {};
   const minRebalanceIntervalMs = riskConfig.minRebalanceIntervalMs ?? 15 * 60 * 1000;
-  const noBuysWindow = minutesToClose <= (riskConfig.noNewEntriesMinutesBeforeClose ?? 30);
+  const noNewEntriesWindow = minutesToClose <= (riskConfig.noNewEntriesMinutesBeforeClose ?? 30);
 
-  // 1. Sells first (exits, stops, EOD flatten, or wide-band trims)
+  // 1. Risk-reducing Exits & Coverings FIRST (closes longs via 'sell' and covers shorts via 'buy'; never crosses 0!)
   for (const [symbol, pos] of positions.entries()) {
-    const targetWeight = posStopEval.triggeredExits.has(symbol)
+    const rawTargetWeight = posStopEval.triggeredExits.has(symbol)
       ? 0
       : (plan.targetWeights.get(symbol) ?? 0);
     const snap = snapshots.get(symbol);
     const price = snap?.price ?? pos.markPrice ?? pos.avgCost;
-    if (!(price > 0) || !(pos.qty > 0)) continue;
+    if (!(price > 0) || Math.abs(pos.qty) <= 1e-9) continue;
 
-    const currentVal = pos.qty * price;
-    const currentWeight = equity > 0 ? currentVal / equity : 0;
-    const weightDiff = targetWeight - currentWeight;
+    const currentSignedVal = pos.qty * price;
+    const currentAbsVal = Math.abs(currentSignedVal);
+    const currentWeight = equity > 0 ? currentSignedVal / equity : 0;
+    // Zero-crossing guard: if target flips sign, flatten to 0 first & enforce 45m cooldown
+    const effectiveTargetWeight = rawTargetWeight * currentWeight < 0 ? 0 : rawTargetWeight;
+    const closeSide = pos.qty > 0 ? 'sell' : 'buy';
+    const closedSide = pos.qty > 0 ? 'long' : 'short';
 
-    if (targetWeight === 0 && currentVal >= 15) {
+    if (effectiveTargetWeight === 0 && currentAbsVal >= 15) {
       rawActions.push({
         symbol,
-        tier: 'exit_1x',
-        side: 'sell',
+        tier: pos.qty > 0 ? 'exit_long' : 'cover_short',
+        side: closeSide,
+        isClosing: true,
+        closedSide,
         currentWeight,
         targetWeight: 0,
-        deltaNotional: -currentVal,
+        deltaNotional: -currentSignedVal,
         heldQty: pos.qty,
         heldQtyRaw: pos.rawQty,
         price,
@@ -539,18 +584,21 @@ export async function runCycle(ctx) {
         urgent: urgentFlatten || posStopEval.triggeredExits.has(symbol),
       });
     } else if (
-      targetWeight > 0 &&
-      weightDiff < -riskConfig.rebalanceWeightBand &&
-      Math.abs(weightDiff * equity) >= 2_500 &&
+      Math.abs(effectiveTargetWeight) > 0 &&
+      Math.abs(currentWeight) - Math.abs(effectiveTargetWeight) > riskConfig.rebalanceWeightBand &&
+      (Math.abs(currentWeight) - Math.abs(effectiveTargetWeight)) * equity >= 2_500 &&
       nowMs - (lastTradeAt[symbol] ?? 0) >= minRebalanceIntervalMs
     ) {
+      const trimAbsNotional = (Math.abs(currentWeight) - Math.abs(effectiveTargetWeight)) * equity;
       rawActions.push({
         symbol,
-        tier: 'trim_1x',
-        side: 'sell',
+        tier: pos.qty > 0 ? 'trim_long' : 'trim_short',
+        side: closeSide,
+        isClosing: true,
+        closedSide,
         currentWeight,
-        targetWeight,
-        deltaNotional: weightDiff * equity,
+        targetWeight: effectiveTargetWeight,
+        deltaNotional: closeSide === 'sell' ? -trimAbsNotional : trimAbsNotional,
         heldQty: pos.qty,
         heldQtyRaw: pos.rawQty,
         price,
@@ -560,30 +608,36 @@ export async function runCycle(ctx) {
     }
   }
 
-  // 2. Buys up to strict <= 25.0% gross exposure cap (>= 75.0% USD cash reserve); zero buys in final 30m!
-  if (!urgentFlatten && !noBuysWindow) {
+  // 2. Fresh Bidirectional Entries (Long 'buy' & Direct-Short 'sell') up to <= 25.0% gross (>= 75.0% cash reserve)
+  if (!urgentFlatten && !noNewEntriesWindow) {
     for (const [symbol, targetWeight] of plan.targetWeights.entries()) {
-      if (!(targetWeight > 0) || posStopEval.triggeredExits.has(symbol)) continue;
+      if (Math.abs(targetWeight) < 0.02 || posStopEval.triggeredExits.has(symbol)) continue;
       if (rejectBackoff[symbol] && nowMs - rejectBackoff[symbol] < REJECT_BACKOFF_MS) continue;
       const snap = snapshots.get(symbol);
       if (!snap || !(snap.price > 0)) continue;
+
       const held = positions.get(symbol)?.qty ?? 0;
-      // Anti-churn rule: once a position is already open, hold it without micro-topping-up unless cooldown passed & large gap
-      if (held > 0 && nowMs - (lastTradeAt[symbol] ?? 0) < minRebalanceIntervalMs) continue;
+      // Never cross zero in one cycle
+      if (Math.abs(held) > 1e-9 && held * targetWeight < 0) continue;
+      if (targetWeight < 0 && snap.shortable === false) continue;
+      if (Math.abs(held) > 1e-9 && nowMs - (lastTradeAt[symbol] ?? 0) < minRebalanceIntervalMs) continue;
 
-      const currentVal = held * snap.price;
-      const currentWeight = equity > 0 ? currentVal / equity : 0;
-      const weightDiff = targetWeight - currentWeight;
-      const minBuyBand = held > 0 ? riskConfig.rebalanceWeightBand : 0.02;
+      const currentSignedVal = held * snap.price;
+      const currentWeight = equity > 0 ? currentSignedVal / equity : 0;
+      const absGap = Math.abs(targetWeight) - Math.abs(currentWeight);
+      const minEntryBand = Math.abs(held) > 1e-9 ? riskConfig.rebalanceWeightBand : 0.02;
 
-      if (weightDiff >= minBuyBand && weightDiff * equity >= 1_500) {
+      if (absGap >= minEntryBand && absGap * equity >= 1_500) {
+        const entrySide = targetWeight > 0 ? 'buy' : 'sell';
         rawActions.push({
           symbol,
-          tier: snap.tier,
-          side: 'buy',
+          tier: targetWeight > 0 ? snap.tier : 'short_1x',
+          side: entrySide,
+          isClosing: false,
+          closedSide: null,
           currentWeight,
           targetWeight,
-          deltaNotional: weightDiff * equity,
+          deltaNotional: (targetWeight - currentWeight) * equity,
           heldQty: held,
           heldQtyRaw: null,
           price: snap.price,
@@ -594,10 +648,11 @@ export async function runCycle(ctx) {
     }
   }
 
+  // Always execute risk-reducing exits/coverings before fresh entries
   rawActions.sort((a, b) =>
-    a.side === b.side
+    a.isClosing === b.isClosing
       ? Math.abs(b.deltaNotional) - Math.abs(a.deltaNotional)
-      : a.side === 'sell'
+      : a.isClosing
         ? -1
         : 1,
   );
@@ -610,6 +665,7 @@ export async function runCycle(ctx) {
       totalDeltaNotional: act.deltaNotional,
       heldQty: act.heldQty,
       heldQtyRaw: act.heldQtyRaw,
+      isClosing: act.isClosing,
       price: act.price,
       windowFills,
       urgentMarket: act.urgent,
@@ -626,30 +682,35 @@ export async function runCycle(ctx) {
   }
 
   const bState = persisted.dayBracket;
+  const armEq = bState.effectiveArmEquity ?? 100_115;
   const floorEqStr =
-    bState.lockedFloorEquity !== null ? `$${bState.lockedFloorEquity.toFixed(2)}` : 'unarmed(<$100055)';
+    bState.lockedFloorEquity !== null
+      ? `$${bState.lockedFloorEquity.toFixed(2)}`
+      : `unarmed(<$${armEq.toFixed(0)})`;
   console.log(
     `[${clockIso}] regime=${sigEval.regime.regime} mode=${plan.mode} (${plan.reason}) ` +
       `equity=$${equity.toFixed(2)} dayPnl=${(bState.dayPnlFrac * 100).toFixed(3)}% ` +
       `racePeak=$${(bState.racePeakEquity ?? equity).toFixed(2)} lockFloor=${floorEqStr} ` +
       `mppmPar=$${(bState.mppmParEquity ?? 100000).toFixed(2)} halted=${bState.dailyHalted} ` +
-      `grossTgt=${(plan.grossWeight * 100).toFixed(2)}% cashRes=${(plan.cashReserveWeight * 100).toFixed(2)}% ` +
-      `minOpen=${minutesSinceOpen.toFixed(1)}m minClose=${minutesToClose.toFixed(1)}m ` +
-      `fills=${windowFills} tag=${(taggedShare * 100).toFixed(0)}% orders=${plannedOrders.length} dryRun=${dryRun}`,
+      `grossTgt=${(plan.grossWeight * 100).toFixed(2)}% netTgt=${((plan.netWeight ?? 0) * 100).toFixed(2)}% ` +
+      `cashRes=${(plan.cashReserveWeight * 100).toFixed(2)}% minOpen=${minutesSinceOpen.toFixed(1)}m ` +
+      `minClose=${minutesToClose.toFixed(1)}m fills=${windowFills} tag=${(taggedShare * 100).toFixed(0)}% ` +
+      `orders=${plannedOrders.length} dryRun=${dryRun}`,
   );
 
   if (dryRun) {
-    for (const s of sigEval.signals.slice(0, 6)) {
+    for (const s of sigEval.signals.slice(0, 8)) {
       console.log(
-        `  [SIGNAL] ${s.symbol.padEnd(5)} (${s.bucket.padEnd(16)}) px=$${s.price.toFixed(2)} ` +
-          `vwapZ=${s.vwapZ.toFixed(2)} emaOk=${String(s.bullAligned).padEnd(5)} ER=${s.kaufmanEr.toFixed(2)} ` +
-          `rsi=${s.rsi14.toFixed(0)} spr=${s.spreadBps?.toFixed(2) ?? '-'}bps score=${s.score.toFixed(2)}`,
+        `  [SIGNAL] ${s.symbol.padEnd(5)} (${s.bucket.padEnd(16)}) dir=${(s.direction ?? 'flat').padEnd(5)} ` +
+          `px=$${s.price.toFixed(2)} vwapZ=${s.vwapZ.toFixed(2)} bull=${String(s.bullAligned).padEnd(5)} ` +
+          `bear=${String(s.bearAligned).padEnd(5)} ER=${s.kaufmanEr.toFixed(2)} rsi=${s.rsi14.toFixed(0)} ` +
+          `spr=${s.spreadBps?.toFixed(2) ?? '-'}bps score=${s.score.toFixed(2)}`,
       );
     }
     for (const o of plannedOrders) {
       const sliceTag = o.sliceTotal > 1 ? ` [${o.sliceIndex}/${o.sliceTotal}]` : '';
       console.log(
-        `  [DRY-RUN] ${o.side.toUpperCase().padEnd(4)} ${o.symbol.padEnd(5)} (${o.tier.padEnd(10)}) ` +
+        `  [DRY-RUN] ${o.side.toUpperCase().padEnd(4)} ${o.symbol.padEnd(5)} (${o.tier.padEnd(11)}) ` +
           `qty=${o.payload.qty} ${o.payload.type}${o.payload.limit_price ? '@' + o.payload.limit_price : ''} ` +
           `cur=${(o.currentWeight * 100).toFixed(2)}%->tgt=${(o.targetWeight * 100).toFixed(2)}%${sliceTag}`,
       );
@@ -696,20 +757,27 @@ export async function runCycle(ctx) {
     persisted.lastTradeAt = persisted.lastTradeAt ?? {};
     persisted.lastTradeAt[req.symbol] = Date.now();
 
-    if (req.side === 'buy') {
+    if (!item.isClosing) {
+      const entrySide = req.side === 'sell' ? 'short' : 'long';
       persisted.dayBracket.positionEntries[req.symbol] = persisted.dayBracket.positionEntries[req.symbol] ?? {
+        side: entrySide,
         entryPrice: item.price,
+        extremePrice: item.price,
         peakPrice: item.price,
         openedAtMs: Date.now(),
       };
     } else if (item.isFullExit) {
-      // Stamp 45-minute re-entry cooldown on ANY full exit so chop cannot re-buy 40s later!
+      // Stamp 45-minute re-entry & direction-flip cooldown on ANY full long exit or short cover!
       persisted.dayBracket.stoppedSymbols = persisted.dayBracket.stoppedSymbols ?? {};
       persisted.dayBracket.stoppedSymbols[req.symbol] = {
         atPrice: item.price,
+        side: item.closedSide,
         reason: 'full_exit_cooldown',
         ts: Date.now(),
       };
+      if (persisted.dayBracket.positionEntries) {
+        delete persisted.dayBracket.positionEntries[req.symbol];
+      }
     }
     savePersistedState(statePath, persisted);
 
@@ -751,7 +819,7 @@ async function main() {
     process.env.BOT_STATE_FILE?.trim() || join(homedir(), '.predicted-stocks-week-01-state.json'),
   );
   const bindMeta = resolveBindMetadata();
-  const persisted = loadPersistedState(statePath, commit8);
+  const persisted = loadPersistedState(statePath, commit8, bindMeta.handle);
 
   if (apiKey && !dryRun) {
     persisted.seq = await reconcileVenueSeq(baseUrl, apiKey, persisted.seq);
@@ -770,7 +838,7 @@ async function main() {
   };
 
   console.log(
-    `Meridian VWAP Alpha v3.1 started (handle=@${bindMeta.handle || 'unbound'}, dryRun=${dryRun}, once=${runOnce}, ` +
+    `Northbridge Equity Desk v4.0 started (handle=@${bindMeta.handle || 'unbound'}, dryRun=${dryRun}, once=${runOnce}, ` +
       `commit8=${commit8}, seq=${persisted.seq}, activePoll=${activePollSec}s, idlePoll=${idlePollSec}s)`,
   );
 
